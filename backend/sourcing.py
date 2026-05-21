@@ -186,7 +186,7 @@ def is_text_risky(title: str, channel: str = "", description: str = "") -> tuple
 # ---------------------------------------------------------------------------
 ALLOWED_RESOLUTIONS = {(1920, 1080), (1280, 720)}
 ALLOWED_FPS = {24, 25, 30, 50, 60}  # 50 included for PAL broadcast sources
-ALLOWED_ASR = {44100, 48000}        # be lenient on 44.1k; many real recordings use it
+ALLOWED_ASR = {48000}               # 48 kHz is MANDATORY for all submissions
 MIN_DURATION_S = 30                 # long-form gate (anything shorter is usually a clip/short)
 MAX_DURATION_S = 60 * 60 * 2        # 2h hard ceiling — avoid 8h streams
 ALLOWED_ASPECT = (16, 9)

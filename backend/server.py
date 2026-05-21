@@ -36,7 +36,7 @@ from models import (
     ExportRequest, ServiceAccountUpload
 )
 from cron_job import VideoCronJob
-from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, check_cookies_health, COOKIES_PATH
+from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, check_cookies_health, COOKIES_PATH, probe_audio_sample_rate
 from grammar import check_text as grammar_check_text, summarize as grammar_summarize, close_client as grammar_close_client
 
 # MongoDB connection
@@ -649,11 +649,16 @@ async def _background_section_download(task_id, video_id, youtube_url, trim_star
         # Step 2: FFmpeg trim
         trimmed_path = await trim_video_ffmpeg(full_path, task_id, video_id, trim_start, trim_end)
         if trimmed_path:
+            # Probe the trimmed file so we store the REAL audio sample rate and
+            # the workspace UI can show it. Trim forces 48 kHz, so this should
+            # always come back 48000 — but probing makes it a verified fact.
+            actual_asr = await probe_audio_sample_rate(trimmed_path)
             await db.tasks.update_one({"id": task_id}, {"$set": {
                 "download_status": "completed",
                 "trimmed_path": trimmed_path,
+                "audio_sample_rate": actual_asr,
             }})
-            logger.info(f"[Task {task_id}] Trim complete: {trimmed_path}")
+            logger.info(f"[Task {task_id}] Trim complete: {trimmed_path} (audio={actual_asr} Hz)")
         else:
             logger.error(f"[Task {task_id}] FFmpeg trim failed")
             await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
@@ -970,6 +975,18 @@ async def validate_relevance(task_id: str, user=Depends(tasker_dep)):
     # Cached clip must exist on disk
     if not task.get("trimmed_path") or not os.path.exists(task.get("trimmed_path", "")):
         issues.append({"type": "VIDEO", "message": "Trimmed video not cached. Please trim and download first."})
+    else:
+        # MANDATORY: audio sample rate must be exactly 48 kHz.
+        # We probe the actual file on disk so a stale DB value can't sneak through.
+        asr = await probe_audio_sample_rate(task["trimmed_path"])
+        if asr != 48000:
+            issues.append({
+                "type": "AUDIO_SAMPLE_RATE",
+                "message": (
+                    f"Audio sample rate must be 48 kHz — detected {asr} Hz. "
+                    "Re-trim the video to regenerate the clip with the correct audio."
+                ),
+            })
 
     return {"issues": issues, "passed": len(issues) == 0}
 

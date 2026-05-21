@@ -43,6 +43,15 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## 48 kHz Audio Guarantee (Feb 2026)
+Three layers of defense to ensure every submitted clip carries 48 kHz audio:
+
+1. **Discovery filter** (`sourcing.py`): `ALLOWED_ASR = {48000}` — videos reporting any other sample rate are rejected before they ever enter the queue.
+2. **Trim-time resample** (`drive_utils.trim_video_ffmpeg`): every FFmpeg trim now runs `-c:a aac -ar 48000 -ac 2 -b:a 192k` so the cached clip is always 48 kHz stereo AAC regardless of source.
+3. **Submission gate** (`server.validate_relevance`): probes the actual bytes on disk via `ffprobe` and fails with `AUDIO_SAMPLE_RATE` if the file isn't exactly 48 kHz. The probed value is also stored on the task as `audio_sample_rate` so the workspace UI can show it.
+
+Frontend (`TaskerWorkspace.js`): the info bar above the player now shows audio sample rate in emerald (when 48 kHz) or red (anything else) — taskers see compliance status at a glance.
+
 ## Grammar / Spelling / Punctuation Service (Feb 2026)
 `/app/backend/grammar.py` wraps the **LanguageTool public HTTP API** (`https://api.languagetool.org/v2/check`) — Java-free, async, with a pooled `httpx.AsyncClient`. Configurable via `LANGUAGETOOL_URL` env var for self-hosted instances.
 

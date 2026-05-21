@@ -398,6 +398,12 @@ export default function TaskerWorkspace() {
             <span className="text-slate-500">Res: <span className="text-white font-mono">{task.resolution}</span></span>
             <span className="text-slate-500">FPS: <span className="text-white font-mono">{task.fps}</span></span>
             <span className="text-slate-500">Duration: <span className="text-white font-mono">{task.trimmed_duration ? `${task.trimmed_duration.toFixed(1)}s (trimmed)` : `${task.duration}s`}</span></span>
+            <span className="text-slate-500">
+              Audio:{" "}
+              <span data-testid="audio-sample-rate" className={`font-mono font-semibold ${task.audio_sample_rate === 48000 ? "text-emerald-400" : task.audio_sample_rate ? "text-red-400" : "text-slate-400"}`}>
+                {task.audio_sample_rate ? `${(task.audio_sample_rate / 1000).toFixed(1)} kHz` : "—"}
+              </span>
+            </span>
             <span className="text-slate-500">Channel: <span className="text-white">{task.channel_name}</span></span>
             {task.download_status === "completed" && <span className="text-emerald-400 font-semibold ml-auto">Playing trimmed clip from cache</span>}
             {task.download_status === "downloading" && <span className="text-amber-400 font-semibold ml-auto">Downloading...</span>}

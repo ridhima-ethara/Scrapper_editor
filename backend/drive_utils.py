@@ -148,7 +148,12 @@ async def check_cookies_health():
 
 
 async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end):
-    """Trim video using FFmpeg. Returns trimmed MP4 file path with audio+video."""
+    """Trim video using FFmpeg and FORCE 48 kHz stereo audio.
+
+    48 kHz is mandatory for downstream submission, so we resample regardless
+    of what the source audio sample rate is.  This guarantees the trimmed
+    MP4 always meets the spec even if YouTube served us 44.1 kHz.
+    """
     output_path = os.path.join(TRIMMED_DIR, f"{task_id}_{video_id}.mp4")
     duration = trim_end - trim_start
 
@@ -157,8 +162,10 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
         "-ss", str(trim_start),
         "-i", input_path,
         "-t", str(duration),
-        "-c:v", "libx264", "-c:a", "aac",
-        "-preset", "fast", "-movflags", "+faststart",
+        # Video: re-encode for clean seek
+        "-c:v", "libx264", "-preset", "fast", "-movflags", "+faststart",
+        # Audio: ALWAYS resample to 48 kHz, stereo, 192 kbps AAC
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
         output_path
     ]
     try:
@@ -167,7 +174,7 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
         )
         await asyncio.wait_for(proc.communicate(), timeout=120)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            logger.info(f"FFmpeg trim OK: {output_path} ({os.path.getsize(output_path)} bytes)")
+            logger.info(f"FFmpeg trim OK (48 kHz audio): {output_path} ({os.path.getsize(output_path)} bytes)")
             return output_path
         # Clean up empty/broken file
         if os.path.exists(output_path):
@@ -177,6 +184,32 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
     except Exception as e:
         logger.error(f"FFmpeg trim error: {e}")
         return None
+
+
+async def probe_audio_sample_rate(file_path: str) -> int:
+    """Return the audio sample rate (Hz) of ``file_path`` or 0 on error.
+
+    Uses ffprobe so the answer reflects the ACTUAL bytes on disk, not
+    cached metadata.  Used as the final submission gate.
+    """
+    if not file_path or not os.path.exists(file_path):
+        return 0
+    cmd = [
+        "/usr/bin/ffprobe", "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=sample_rate",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file_path,
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        return int((stdout.decode().strip() or "0"))
+    except (asyncio.TimeoutError, ValueError, Exception) as e:
+        logger.warning(f"ffprobe audio sample rate failed for {file_path}: {e}")
+        return 0
 
 
 async def upload_to_drive(db, file_path, filename, folder_name=None):
