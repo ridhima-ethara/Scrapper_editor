@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
-import { Users, VideoCamera, ListChecks, TrendUp, Clock, CheckCircle } from "@phosphor-icons/react";
+import {
+  Users, VideoCamera, ListChecks, TrendUp, Clock, CheckCircle,
+  Play, Stop, ArrowsClockwise, Lightning
+} from "@phosphor-icons/react";
 
 function MetricCard({ icon: Icon, label, value, color }) {
   return (
@@ -18,10 +21,26 @@ function MetricCard({ icon: Icon, label, value, color }) {
 export default function AdminDashboard() {
   const [metrics, setMetrics] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [cronLoading, setCronLoading] = useState(false);
+
+  const fetchMetrics = () => {
+    api.get("/admin/metrics").then(r => setMetrics(r.data)).catch(() => {}).finally(() => setLoading(false));
+  };
 
   useEffect(() => {
-    api.get("/admin/metrics").then(r => setMetrics(r.data)).catch(() => {}).finally(() => setLoading(false));
+    fetchMetrics();
+    const interval = setInterval(fetchMetrics, 15000);
+    return () => clearInterval(interval);
   }, []);
+
+  const toggleCron = async (action) => {
+    setCronLoading(true);
+    try {
+      await api.post(`/cron/${action}`);
+      fetchMetrics();
+    } catch {}
+    setCronLoading(false);
+  };
 
   if (loading) return (
     <DashboardLayout title="Dashboard">
@@ -32,10 +51,68 @@ export default function AdminDashboard() {
   const um = metrics?.user_metrics || {};
   const dm = metrics?.dataset_metrics || {};
   const pm = metrics?.productivity || {};
+  const cron = metrics?.cron_status || {};
 
   return (
     <DashboardLayout title="Admin Dashboard">
       <div className="space-y-8">
+        {/* Cron Job Status */}
+        <section>
+          <h3 className="text-sm uppercase tracking-[0.1em] text-[#94A3B8] mb-4 font-medium">Video Discovery Cron Job</h3>
+          <div className="bg-[#0F0F0F] border border-[#1A2222] rounded-sm p-5">
+            <div className="flex items-center justify-between flex-wrap gap-4">
+              <div className="flex items-center gap-4">
+                <div className={`w-3 h-3 rounded-full ${cron.status === "running" ? "bg-[#10B981] animate-pulse" : "bg-[#EF4444]"}`} />
+                <span className="text-[#F8FAFC] font-medium">{cron.status === "running" ? "Running" : "Stopped"}</span>
+                {cron.status === "running" && cron.current_subcategory && (
+                  <span className="text-xs text-[#94A3B8] bg-[#141414] border border-[#1A2222] rounded-sm px-2 py-1">
+                    Processing: {cron.current_category}/{cron.current_subcategory}
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-2">
+                {cron.status !== "running" ? (
+                  <button
+                    data-testid="start-cron-btn"
+                    onClick={() => toggleCron("start")}
+                    disabled={cronLoading}
+                    className="bg-[#0D9488] text-white hover:bg-[#14B8A6] rounded-sm text-sm px-4 py-2 disabled:opacity-50 flex items-center gap-2"
+                  >
+                    <Play size={14} /> Start
+                  </button>
+                ) : (
+                  <button
+                    data-testid="stop-cron-btn"
+                    onClick={() => toggleCron("stop")}
+                    disabled={cronLoading}
+                    className="bg-[#EF4444] text-white hover:bg-[#DC2626] rounded-sm text-sm px-4 py-2 disabled:opacity-50 flex items-center gap-2"
+                  >
+                    <Stop size={14} /> Stop
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-4">
+              <div>
+                <p className="text-xs text-[#94A3B8]">Total Discovered</p>
+                <p className="text-lg font-bold text-[#5EEAD4]">{cron.total_discovered || 0}</p>
+              </div>
+              <div>
+                <p className="text-xs text-[#94A3B8]">Cycles Completed</p>
+                <p className="text-lg font-bold text-[#F8FAFC]">{cron.cycle_count || 0}</p>
+              </div>
+              <div>
+                <p className="text-xs text-[#94A3B8]">Errors</p>
+                <p className="text-lg font-bold text-[#EF4444]">{cron.errors || 0}</p>
+              </div>
+              <div>
+                <p className="text-xs text-[#94A3B8]">Last Run</p>
+                <p className="text-xs font-mono text-[#94A3B8]">{cron.last_run ? new Date(cron.last_run).toLocaleTimeString() : "N/A"}</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section>
           <h3 className="text-sm uppercase tracking-[0.1em] text-[#94A3B8] mb-4 font-medium">User Metrics</h3>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

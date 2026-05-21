@@ -248,28 +248,120 @@ export default function TaskerWorkspace() {
 
           {/* Trim Controls (only when on TRIM step) */}
           {step === "TRIM" && (
-            <div className="bg-[#0F0F0F] border-t border-[#1A2222] px-4 py-4 space-y-3">
+            <div className="bg-[#0F0F0F] border-t border-[#1A2222] px-4 py-4 space-y-4">
               <div className="flex items-center gap-2">
                 <Scissors size={16} className="text-[#5EEAD4]" />
                 <span className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] font-medium">Trim Controls</span>
-                <span className={`ml-auto font-mono text-xs ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "text-[#10B981]" : "text-[#EF4444]"}`}>
-                  {trimmedDuration.toFixed(1)}s {trimmedDuration < 8 || trimmedDuration > 15 ? "(must be 8-15s)" : ""}
+                <span className={`ml-auto font-mono text-sm font-bold ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "text-[#10B981]" : "text-[#EF4444]"}`}>
+                  {trimmedDuration.toFixed(1)}s {trimmedDuration < 8 ? "(min 8s)" : trimmedDuration > 15 ? "(max 15s)" : ""}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="text-xs text-[#94A3B8] mb-1 block">Start (s)</label>
-                  <input data-testid="trim-start" type="number" step="0.1" min={0} max={task.duration} value={trimStart} onChange={e => setTrimStart(parseFloat(e.target.value) || 0)} className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm font-mono text-[#F8FAFC] px-3 py-2 focus:outline-none focus:ring-1 focus:ring-[#14B8A6]" />
+
+              {/* Range Slider Track */}
+              <div className="relative pt-2 pb-1">
+                <div className="relative h-8 bg-[#0A0A0A] rounded-sm border border-[#1A2222] overflow-hidden">
+                  {/* Selected range highlight */}
+                  <div
+                    className="absolute top-0 bottom-0 bg-[#0D9488]/30 border-l-2 border-r-2 border-[#14B8A6]"
+                    style={{
+                      left: `${(trimStart / (task.duration || 1)) * 100}%`,
+                      width: `${((trimEnd - trimStart) / (task.duration || 1)) * 100}%`
+                    }}
+                  />
+                  {/* Start handle */}
+                  <input
+                    data-testid="trim-slider-start"
+                    type="range"
+                    min={0}
+                    max={task.duration || 100}
+                    step={0.1}
+                    value={trimStart}
+                    onChange={e => {
+                      const v = parseFloat(e.target.value);
+                      if (v < trimEnd) setTrimStart(v);
+                    }}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                    style={{ pointerEvents: "auto" }}
+                  />
                 </div>
-                <div>
-                  <label className="text-xs text-[#94A3B8] mb-1 block">End (s)</label>
-                  <input data-testid="trim-end" type="number" step="0.1" min={0} max={task.duration} value={trimEnd} onChange={e => setTrimEnd(parseFloat(e.target.value) || 0)} className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm font-mono text-[#F8FAFC] px-3 py-2 focus:outline-none focus:ring-1 focus:ring-[#14B8A6]" />
+                {/* Time markers */}
+                <div className="flex justify-between text-[10px] font-mono text-[#475569] mt-1">
+                  <span>0s</span>
+                  <span>{((task.duration || 0) / 4).toFixed(0)}s</span>
+                  <span>{((task.duration || 0) / 2).toFixed(0)}s</span>
+                  <span>{((task.duration || 0) * 3 / 4).toFixed(0)}s</span>
+                  <span>{(task.duration || 0).toFixed(0)}s</span>
                 </div>
               </div>
-              <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15} className="bg-[#0D9488] text-white hover:bg-[#14B8A6] rounded-sm transition-colors font-medium text-sm px-4 py-2 disabled:opacity-50 flex items-center gap-2">
+
+              {/* Precise Input Boxes */}
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="text-xs text-[#94A3B8] mb-1 block">Start (seconds)</label>
+                  <input
+                    data-testid="trim-start"
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    max={task.duration}
+                    value={trimStart}
+                    onChange={e => setTrimStart(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm font-mono text-[#F8FAFC] px-3 py-2 focus:outline-none focus:ring-1 focus:ring-[#14B8A6] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-[#94A3B8] mb-1 block">End (seconds)</label>
+                  <input
+                    data-testid="trim-end"
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    max={task.duration}
+                    value={trimEnd}
+                    onChange={e => setTrimEnd(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm font-mono text-[#F8FAFC] px-3 py-2 focus:outline-none focus:ring-1 focus:ring-[#14B8A6] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-[#94A3B8] mb-1 block">Duration</label>
+                  <div className={`w-full bg-[#0A0A0A] border rounded-sm text-sm font-mono px-3 py-2 ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "border-[#10B981]/50 text-[#10B981]" : "border-[#EF4444]/50 text-[#EF4444]"}`}>
+                    {trimmedDuration.toFixed(1)}s
+                  </div>
+                </div>
+              </div>
+
+              {/* Preview trimmed segment */}
+              {trimStart > 0 || trimEnd !== task.duration ? (
+                <div className="bg-[#0A0A0A] border border-[#1A2222] rounded-sm p-3">
+                  <p className="text-xs text-[#94A3B8] mb-2">Trimmed Clip Preview ({trimStart.toFixed(1)}s - {trimEnd.toFixed(1)}s)</p>
+                  <div className="aspect-video rounded-sm overflow-hidden">
+                    <iframe
+                      data-testid="trimmed-preview"
+                      src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(trimStart)}&end=${Math.floor(trimEnd)}&autoplay=0`}
+                      className="w-full h-full"
+                      allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                      title="Trimmed Preview"
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15} className="w-full bg-[#0D9488] text-white hover:bg-[#14B8A6] rounded-sm transition-colors font-medium text-sm px-4 py-2.5 disabled:opacity-50 flex items-center justify-center gap-2">
                 {loading ? <Spinner size={14} className="animate-spin" /> : <Scissors size={14} />}
-                Save Trim
+                Save Trim & Upload to Drive
               </button>
+
+              {task.download_status === "downloading" && (
+                <div className="flex items-center gap-2 text-xs text-[#F59E0B]">
+                  <Spinner size={12} className="animate-spin" /> Downloading video in background...
+                </div>
+              )}
+              {task.drive_link && (
+                <div className="text-xs text-[#5EEAD4]">
+                  Drive: <a href={task.drive_link} target="_blank" rel="noreferrer" className="hover:underline">{task.drive_link}</a>
+                </div>
+              )}
             </div>
           )}
         </div>

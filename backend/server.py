@@ -31,6 +31,8 @@ from models import (
     MetadataForm, PromptSubmit, BypassRequest, QRReviewAction,
     ExportRequest, ServiceAccountUpload
 )
+from cron_job import VideoCronJob
+from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
@@ -39,6 +41,9 @@ db = client[os.environ['DB_NAME']]
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
+
+# Cron job instance
+cron_job = VideoCronJob(db)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -204,6 +209,20 @@ async def update_user_status(user_id: str, body: StatusUpdate, user=Depends(admi
     await log_audit(user["_id"], user["email"], "USER_STATUS_CHANGED", f"User {user_id} status changed to {body.status}")
     return {"message": f"Status updated to {body.status}"}
 
+@api_router.put("/admin/users/{user_id}/password")
+async def reset_user_password(user_id: str, request: Request, user=Depends(admin_dep)):
+    body = await request.json()
+    new_password = body.get("password", "")
+    if len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    hashed = hash_password(new_password)
+    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"password_hash": hashed}})
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    target_user = await db.users.find_one({"_id": ObjectId(user_id)})
+    await log_audit(user["_id"], user["email"], "PASSWORD_RESET", f"Password reset for {target_user['email']}")
+    return {"message": "Password updated"}
+
 
 # ══════════════════════════════════════════════════════
 #  ADMIN: DASHBOARD METRICS
@@ -244,7 +263,8 @@ async def get_dashboard_metrics(user=Depends(admin_dep)):
             "total_tasks": total_tasks,
             "completed": completed_tasks,
             "pending": pending_tasks
-        }
+        },
+        "cron_status": cron_job.get_stats()
     }
 
 
@@ -492,11 +512,14 @@ async def review_video(task_id: str, body: VideoReviewAction, user=Depends(taske
     if body.action == "approve":
         await db.tasks.update_one({"id": task_id}, {"$set": {
             "step": "TRIM",
+            "download_status": "downloading",
             "updated_at": datetime.now(timezone.utc).isoformat()
         }})
         await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "APPROVED"}})
         await log_audit(user["_id"], user["email"], "VIDEO_APPROVED", f"Video {task['video_id']} approved")
-        return {"message": "Video approved, proceed to trimming"}
+        # Start background download
+        asyncio.create_task(_background_download(task_id, task["video_id"], task["youtube_url"]))
+        return {"message": "Video approved, downloading in background. Proceed to trimming."}
 
     elif body.action == "reject":
         await db.tasks.update_one({"id": task_id}, {"$set": {
@@ -519,6 +542,35 @@ async def review_video(task_id: str, body: VideoReviewAction, user=Depends(taske
 
     raise HTTPException(status_code=400, detail="Invalid action")
 
+async def _background_download(task_id, video_id, youtube_url):
+    """Background task to download video after approval."""
+    try:
+        local_path = await download_video(video_id, youtube_url)
+        if local_path:
+            await db.tasks.update_one({"id": task_id}, {"$set": {
+                "download_status": "completed",
+                "local_path": local_path,
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }})
+            logger.info(f"Background download complete for task {task_id}")
+        else:
+            await db.tasks.update_one({"id": task_id}, {"$set": {
+                "download_status": "failed",
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }})
+    except Exception as e:
+        logger.error(f"Background download error for {task_id}: {e}")
+        await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+
+@api_router.get("/tasks/{task_id}/download-status")
+async def get_download_status(task_id: str, user=Depends(current_user_dep)):
+    # First check if task exists, then get specific fields
+    task_exists = await db.tasks.find_one({"id": task_id}, {"_id": 1})
+    if not task_exists:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task = await db.tasks.find_one({"id": task_id}, {"_id": 0, "download_status": 1, "local_path": 1})
+    return {"download_status": task.get("download_status", "pending") if task else "pending", "has_local": bool(task.get("local_path")) if task else False}
+
 # Step 2: Video Trimming
 @api_router.post("/tasks/{task_id}/trim")
 async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
@@ -538,7 +590,32 @@ async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
         "updated_at": datetime.now(timezone.utc).isoformat()
     }})
     await log_audit(user["_id"], user["email"], "VIDEO_TRIMMED", f"Task {task_id}: {body.trim_start}s - {body.trim_end}s")
+
+    # Background: FFmpeg trim + Drive upload
+    if task.get("local_path"):
+        asyncio.create_task(_background_trim_and_upload(task_id, task["video_id"], task["local_path"], body.trim_start, body.trim_end, task.get("category", "")))
+
     return {"message": "Trim saved", "trimmed_duration": trimmed_duration}
+
+async def _background_trim_and_upload(task_id, video_id, local_path, trim_start, trim_end, category):
+    """Background: trim with FFmpeg, then upload trimmed clip to Drive."""
+    try:
+        trimmed_path = await trim_video_ffmpeg(local_path, video_id, trim_start, trim_end)
+        if trimmed_path:
+            await db.tasks.update_one({"id": task_id}, {"$set": {"trimmed_path": trimmed_path}})
+            # Upload to Drive
+            folder_name = f"EtharaAI_{category}" if category else "EtharaAI_Videos"
+            filename = f"{video_id}_trim_{trim_start}s_{trim_end}s.mp4"
+            file_id, drive_link = await upload_to_drive(db, trimmed_path, filename, folder_name)
+            if drive_link:
+                await db.tasks.update_one({"id": task_id}, {"$set": {
+                    "drive_file_id": file_id,
+                    "drive_link": drive_link,
+                    "updated_at": datetime.now(timezone.utc).isoformat()
+                }})
+                logger.info(f"Trimmed + uploaded task {task_id} to Drive: {drive_link}")
+    except Exception as e:
+        logger.error(f"Trim/upload error for {task_id}: {e}")
 
 # Step 3: Metadata Form
 @api_router.post("/tasks/{task_id}/metadata")
@@ -905,14 +982,41 @@ async def get_drive_service():
     return build('drive', 'v3', credentials=creds)
 
 @api_router.post("/tasks/{task_id}/upload-drive")
-async def upload_to_drive(task_id: str, user=Depends(tasker_dep)):
+async def upload_to_drive_endpoint(task_id: str, user=Depends(tasker_dep)):
     task = await db.tasks.find_one({"id": task_id})
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    service = await get_drive_service()
-    if not service:
-        raise HTTPException(status_code=400, detail="Google Drive not configured. Ask admin to set up service account.")
-    return {"message": "Drive upload not implemented yet - service account needs to be configured by admin", "drive_link": None}
+    trimmed_path = task.get("trimmed_path")
+    if not trimmed_path:
+        raise HTTPException(status_code=400, detail="Video not yet trimmed")
+    folder_name = f"EtharaAI_{task.get('category', 'Videos')}"
+    filename = f"{task['video_id']}_trim.mp4"
+    file_id, drive_link = await upload_to_drive(db, trimmed_path, filename, folder_name)
+    if drive_link:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"drive_file_id": file_id, "drive_link": drive_link}})
+        return {"drive_link": drive_link, "drive_file_id": file_id}
+    raise HTTPException(status_code=500, detail="Upload failed - check Drive service account config")
+
+
+# ══════════════════════════════════════════════════════
+#  CRON JOB CONTROL
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/cron/start")
+async def start_cron(user=Depends(admin_dep)):
+    await cron_job.start()
+    await log_audit(user["_id"], user["email"], "CRON_STARTED", "Video discovery cron job started")
+    return {"message": "Cron job started", "stats": cron_job.get_stats()}
+
+@api_router.post("/cron/stop")
+async def stop_cron(user=Depends(admin_dep)):
+    await cron_job.stop()
+    await log_audit(user["_id"], user["email"], "CRON_STOPPED", "Video discovery cron job stopped")
+    return {"message": "Cron job stopped", "stats": cron_job.get_stats()}
+
+@api_router.get("/cron/status")
+async def cron_status(user=Depends(admin_dep)):
+    return cron_job.get_stats()
 
 
 # ══════════════════════════════════════════════════════
@@ -955,7 +1059,10 @@ async def startup():
     await db.audit_logs.create_index("timestamp")
     await seed_admin(db)
     await seed_categories(db)
-    logger.info("Platform started, admin seeded, categories loaded, indexes created")
+    await seed_service_account(db)
+    # Auto-start cron job
+    await cron_job.start()
+    logger.info("Platform started, admin seeded, categories loaded, cron job started")
 
 
 async def seed_categories(database):
@@ -1010,4 +1117,31 @@ async def seed_categories(database):
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    await cron_job.stop()
     client.close()
+
+
+async def seed_service_account(database):
+    """Seed Google Drive service account."""
+    existing = await database.settings.find_one({"key": "google_drive_service_account"})
+    if existing:
+        return
+    sa_json = {
+        "type": "service_account",
+        "project_id": "example-project",
+        "private_key_id": "REDACTED_PRIVATE_KEY_ID",
+        "private_key": "REDACTED_PRIVATE_KEY",
+        "client_email": "service-account@example-project.iam.gserviceaccount.com",
+        "client_id": "REDACTED_CLIENT_ID",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+        "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/service-account%40example-project.iam.gserviceaccount.com",
+        "universe_domain": "googleapis.com"
+    }
+    await database.settings.update_one(
+        {"key": "google_drive_service_account"},
+        {"$set": {"key": "google_drive_service_account", "value": sa_json, "updated_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True
+    )
+    logger.info("Google Drive service account seeded")
