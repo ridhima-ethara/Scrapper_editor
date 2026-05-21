@@ -88,7 +88,7 @@ export default function TaskerDashboard() {
 
   return (
     <DashboardLayout title="Tasker Dashboard">
-      <div className="space-y-6 max-w-5xl">
+      <div className="space-y-6 max-w-7xl mx-auto">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 stagger-children">
           {stats.map(s => (
             <StatCard key={s.key} icon={s.icon} label={s.label} value={s.value} color={s.color}

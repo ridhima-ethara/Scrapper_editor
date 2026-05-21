@@ -1,15 +1,26 @@
 import React, { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
 import { formatApiError } from "@/lib/utils";
 import {
   CheckCircle, XCircle, VideoCamera, CaretDown, CaretUp, Spinner,
-  BookOpen, PencilSimple, MagnifyingGlass, X
+  BookOpen, PencilSimple, MagnifyingGlass, X, ArrowsClockwise, ChatCircle
 } from "@phosphor-icons/react";
 
 const STYLES = ["Exhaustive", "Precise", "Casual", "Narrative", "Creative", "Terse"];
 
+// Action labels exposed to QRs. The backend keys remain stable; only the UI
+// labels changed per product requirement.
+const ACTION_LABELS = {
+  approve:        "Approve",
+  send_to_self:   "Send to Self",
+  reject_prompt:  "Prompt Issue · SBQ to Tasker",
+  reject_video:   "Reject Task",
+};
+
 export default function QRReviewQueue() {
+  const navigate = useNavigate();
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState(null);
@@ -52,6 +63,8 @@ export default function QRReviewQueue() {
   };
 
   const reviewTask = async (task, action) => {
+    // Only approve + send_to_self can run without remarks; the two rejection
+    // actions still require a reason.
     if ((action === "reject_prompt" || action === "reject_video") && !remarks) {
       setError("Remarks required for rejection");
       return;
@@ -70,8 +83,13 @@ export default function QRReviewQueue() {
     try {
       const { data } = await api.post(`/qr/tasks/${task.id}/review`, payload);
       const editsMsg = data.edits_applied?.length ? ` (edits: ${data.edits_applied.join(", ")})` : "";
-      setSuccess(`Task ${action.replace(/_/g, " ")}${editsMsg}`);
+      setSuccess(`${ACTION_LABELS[action] || action}${editsMsg}`);
       setExpanded(null); setRemarks(""); setGrammarResult(null);
+      if (action === "send_to_self" && data.link) {
+        // Bounce the QR straight into the tasker workspace on the picked-up task.
+        navigate(data.link);
+        return;
+      }
       fetchTasks(search);
     } catch (err) {
       setError(formatApiError(err.response?.data?.detail));
@@ -101,7 +119,7 @@ export default function QRReviewQueue() {
 
   return (
     <DashboardLayout title="QR Review Queue">
-      <div className="space-y-4 max-w-5xl">
+      <div className="space-y-4 max-w-7xl mx-auto">
         {/* Search by tasker name / email */}
         <div className="relative">
           <MagnifyingGlass size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
@@ -242,19 +260,23 @@ export default function QRReviewQueue() {
                           placeholder="Add remarks (required for rejections)"
                           className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm text-white px-3 py-2 resize-none focus:outline-none focus:ring-1 focus:ring-teal-500" />
                       </div>
-                      <div className="flex gap-3">
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
                         <button data-testid={`approve-task-${task.id}`} onClick={() => reviewTask(task, "approve")} disabled={actionLoading}
-                          className="flex-1 bg-teal-600 text-white hover:bg-teal-500 rounded-xl font-semibold text-sm px-4 py-3 disabled:opacity-40 flex items-center justify-center gap-2 transition-all">
-                          {actionLoading ? <Spinner size={14} className="animate-spin" /> : <CheckCircle size={14} />}
-                          {hasEdits(task) ? "Save Edits & Approve" : "Approve"}
+                          className="bg-teal-600 text-white hover:bg-teal-500 rounded-xl font-semibold text-xs px-3 py-2.5 disabled:opacity-40 flex items-center justify-center gap-1.5 transition-all">
+                          {actionLoading ? <Spinner size={12} className="animate-spin" /> : <CheckCircle size={12} weight="fill" />}
+                          {hasEdits(task) ? "Save & Approve" : ACTION_LABELS.approve}
+                        </button>
+                        <button data-testid={`send-to-self-${task.id}`} onClick={() => reviewTask(task, "send_to_self")} disabled={actionLoading}
+                          className="bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/20 rounded-xl font-semibold text-xs px-3 py-2.5 disabled:opacity-40 flex items-center justify-center gap-1.5 transition-all">
+                          <ArrowsClockwise size={12} weight="fill" /> {ACTION_LABELS.send_to_self}
                         </button>
                         <button data-testid={`reject-prompt-${task.id}`} onClick={() => reviewTask(task, "reject_prompt")} disabled={actionLoading}
-                          className="flex-1 bg-amber-500/10 border border-amber-500/20 text-amber-300 hover:bg-amber-500/20 rounded-xl font-semibold text-sm px-4 py-3 disabled:opacity-40 flex items-center justify-center gap-2 transition-all">
-                          <XCircle size={14} /> Reject Prompt
+                          className="bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 rounded-xl font-semibold text-xs px-3 py-2.5 disabled:opacity-40 flex items-center justify-center gap-1.5 transition-all">
+                          <ChatCircle size={12} weight="fill" /> {ACTION_LABELS.reject_prompt}
                         </button>
                         <button data-testid={`reject-video-${task.id}`} onClick={() => reviewTask(task, "reject_video")} disabled={actionLoading}
-                          className="flex-1 bg-red-500/10 border border-red-500/20 text-red-300 hover:bg-red-500/20 rounded-xl font-semibold text-sm px-4 py-3 disabled:opacity-40 flex items-center justify-center gap-2 transition-all">
-                          <XCircle size={14} /> Reject Video
+                          className="bg-red-500/10 border border-red-500/30 text-red-300 hover:bg-red-500/20 rounded-xl font-semibold text-xs px-3 py-2.5 disabled:opacity-40 flex items-center justify-center gap-1.5 transition-all">
+                          <XCircle size={12} weight="fill" /> {ACTION_LABELS.reject_video}
                         </button>
                       </div>
                     </div>

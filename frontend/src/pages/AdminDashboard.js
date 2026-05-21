@@ -63,7 +63,7 @@ export default function AdminDashboard() {
 
   return (
     <DashboardLayout title="Admin Dashboard">
-      <div className="space-y-8 max-w-7xl">
+      <div className="space-y-6 max-w-7xl mx-auto">
         {/* Cron Job */}
         <section className="animate-in">
           <h3 className="text-[11px] uppercase tracking-widest text-slate-500 font-semibold mb-3">Video Discovery Cron Job</h3>

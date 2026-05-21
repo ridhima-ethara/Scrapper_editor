@@ -72,7 +72,7 @@ export default function QRDashboard() {
 
   return (
     <DashboardLayout title="QR Dashboard">
-      <div className="space-y-6 max-w-6xl">
+      <div className="space-y-6 max-w-7xl mx-auto">
         {/* Hero header — same visual language as Admin */}
         <section className="bg-gradient-to-br from-teal-500/[0.04] via-[#0C0C0C] to-[#0C0C0C] border border-[#161A1A] rounded-2xl p-6 animate-in">
           <div className="flex items-center justify-between flex-wrap gap-4">

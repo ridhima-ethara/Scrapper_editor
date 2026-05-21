@@ -43,6 +43,16 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Notifications + Profile + QR Actions (Feb 2026)
+- **Notifications inbox** (`/api/notifications`): per-user with unread counter. Fan-out helpers `notify_user()` and `notify_role()` push events into the `notifications` collection. Hooked into: task approved → tasker; prompt issue → tasker; task rejected → tasker; bypass requested → all QRs; new submission → all QRs; QR picks up own task → self.
+- **Bell in Topbar** polls `/api/notifications` every 30 s. Unread badge + dropdown. Clicking a notification routes the user to the relevant page and marks it read. `Mark all read` button included.
+- **Profile dropdown** in Topbar: avatar with initials, full identity card (name/email/active role/all roles/status/tasks completed), shortcuts to Manage Users / Activity Log / Platform Settings (role-gated), and Sign Out.
+- **QR action rename + new "Send to Self"**:
+  - `Reject prompt` → "Prompt Issue · SBQ to Tasker" (unchanged backend behaviour)
+  - `Reject video` → "Reject Task"
+  - **NEW** "Send to Self" — `POST /qr/tasks/{id}/review {action:"send_to_self"}` reassigns the task to the QR as an SBQ rework, resets `step=METADATA`, clears the linter, and the UI jumps the QR straight into the workspace on that task.
+- **Layout alignment**: Admin/Tasker/QR dashboards + Review Queue all use `max-w-7xl mx-auto space-y-6` so content edges line up identically.
+
 ## Recent Fixes (Feb 2026)
 - **Prompt-edit invalidates QC**: the linter now stores a `prompt_snapshot`. Saving metadata with a different prompt wipes `linter_result`; the `/submit` endpoint additionally guards against stale snapshots and rejects with a clear message. UI shows an amber "Prompt edited — run Prompt QC again" warning and disables the submit button.
 - **Misleading trim copy**: "Trim saved! Uploading to Drive..." replaced with "Trim saved. Preparing the cached clip..." — Drive upload only happens on final submit (already correct further down the flow).

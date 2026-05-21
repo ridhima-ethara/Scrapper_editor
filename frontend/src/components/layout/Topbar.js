@@ -1,7 +1,9 @@
 import React, { useState, useRef, useEffect } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useNavigate } from "react-router-dom";
-import { Bell, CaretDown, ArrowsLeftRight, Check } from "@phosphor-icons/react";
+import { CaretDown, ArrowsLeftRight, Check } from "@phosphor-icons/react";
+import NotificationsBell from "./NotificationsBell";
+import ProfileMenu from "./ProfileMenu";
 
 const ROLE_LABELS = {
   admin: "Admin",
@@ -75,12 +77,8 @@ export default function Topbar({ title }) {
             )}
           </div>
         )}
-        <button data-testid="notifications-btn" className="w-8 h-8 rounded-lg bg-white/[0.04] flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.08] transition-all">
-          <Bell size={16} />
-        </button>
-        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-teal-500 to-teal-700 flex items-center justify-center text-white text-xs font-bold shadow-lg shadow-teal-500/20">
-          {user?.name?.[0]?.toUpperCase() || "U"}
-        </div>
+        <NotificationsBell />
+        <ProfileMenu />
       </div>
     </header>
   );

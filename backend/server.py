@@ -81,6 +81,45 @@ async def log_audit(user_id: str, user_email: str, action: str, details: str = "
         "timestamp": datetime.now(timezone.utc).isoformat()
     })
 
+# ─────────── Helper: Notifications ───────────
+async def notify_user(user_id: str, *, kind: str, title: str, message: str, link: str = "", task_id: str = ""):
+    """Push one notification onto a user's inbox.
+
+    ``kind`` is a coarse category (task_approved, prompt_rejected, etc.) the UI
+    uses to pick an icon / colour. ``link`` is the in-app route the user should
+    land on when they click the notification.
+    """
+    if not user_id:
+        return
+    await db.notifications.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": str(user_id),
+        "kind": kind,
+        "title": title,
+        "message": message,
+        "link": link,
+        "task_id": task_id,
+        "read": False,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+async def notify_role(role: str, *, kind: str, title: str, message: str, link: str = "", task_id: str = "", exclude_user_id: str = ""):
+    """Broadcast a notification to every user that holds ``role``.
+
+    Walks ``users`` once and fans out — fine for our scale (dozens of users).
+    Skip ``exclude_user_id`` so we don't notify the actor who triggered the event.
+    """
+    cursor = db.users.find(
+        {"$or": [{"role": role}, {"roles": role}], "status": "active"},
+        {"_id": 1},
+    )
+    async for u in cursor:
+        uid = str(u["_id"])
+        if uid == str(exclude_user_id):
+            continue
+        await notify_user(uid, kind=kind, title=title, message=message, link=link, task_id=task_id)
+
 # ─────────── Helper: Serialize MongoDB doc ───────────
 def serialize_doc(doc):
     if doc is None:
@@ -873,6 +912,16 @@ async def request_bypass(task_id: str, body: BypassRequest, user=Depends(tasker_
         "updated_at": datetime.now(timezone.utc).isoformat()
     }})
     await log_audit(user["_id"], user["email"], "BYPASS_REQUESTED", f"Task {task_id}: {body.reason}")
+    # Fan out to all QR users so the request appears in their bell immediately.
+    await notify_role(
+        "qr",
+        kind="bypass_requested",
+        title="Bypass request pending",
+        message=f"{user['email']} requested a linter bypass — reason: {body.reason}",
+        link="/bypass-queue",
+        task_id=task_id,
+        exclude_user_id=user["_id"],
+    )
     bypass_doc.pop("_id", None)
     return bypass_doc
 
@@ -939,6 +988,15 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
 
     await db.tasks.update_one({"id": task_id}, {"$set": update_fields})
     await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted. Drive: {drive_link or 'upload failed'}")
+    # Notify every QR reviewer that a fresh submission is in the queue.
+    await notify_role(
+        "qr",
+        kind="new_submission",
+        title="New task for review",
+        message=f"{user['email']} submitted “{task.get('title') or task.get('video_id', '')}” for QR review.",
+        link="/review-queue",
+        task_id=task_id,
+    )
 
     msg = "Task submitted for QR review"
     if not drive_link:
@@ -1124,7 +1182,6 @@ async def grammar_health(user=Depends(admin_dep)):
 # ══════════════════════════════════════════════════════
 
 @api_router.get("/qr/tasks")
-@api_router.get("/qr/tasks")
 async def get_qr_tasks(status: Optional[str] = "SUBMITTED", q: Optional[str] = None, user=Depends(qr_dep)):
     """List tasks for the QR review queue.
 
@@ -1212,6 +1269,15 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
         if edits_applied:
             audit_msg += f" (QR edits: {', '.join(edits_applied)})"
         await log_audit(user["_id"], user["email"], "TASK_APPROVED", audit_msg)
+        # Notify the original tasker that their submission was approved.
+        await notify_user(
+            task.get("tasker_id"),
+            kind="task_approved",
+            title="Task approved",
+            message=f"Your submission for “{task.get('title') or task.get('video_id', '')}” was approved by {user['email']}.",
+            link="/my-tasks",
+            task_id=task_id,
+        )
         return {"message": "Task approved", "edits_applied": edits_applied}
 
     elif body.action == "reject_prompt":
@@ -1237,6 +1303,14 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
         })
         await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_rejected": 1}})
         await log_audit(user["_id"], user["email"], "PROMPT_REJECTED", f"Task {task_id} prompt rejected: {body.remarks}")
+        await notify_user(
+            task.get("tasker_id"),
+            kind="prompt_issue",
+            title="Prompt needs revision",
+            message=f"QR returned your task for prompt fixes: {body.remarks}",
+            link=f"/workspace?task={task_id}",
+            task_id=task_id,
+        )
         return {"message": "Prompt rejected, sent back to tasker"}
 
     elif body.action == "reject_video":
@@ -1261,9 +1335,83 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
         await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "BLACKLISTED"}})
         await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_rejected": 1}})
         await log_audit(user["_id"], user["email"], "VIDEO_REJECTED_QR", f"Task {task_id} video rejected: {body.remarks}")
+        await notify_user(
+            task.get("tasker_id"),
+            kind="task_rejected",
+            title="Task rejected",
+            message=f"QR rejected the video for this task: {body.remarks}",
+            link="/my-tasks",
+            task_id=task_id,
+        )
         return {"message": "Video rejected and blacklisted"}
 
+    elif body.action == "send_to_self":
+        # The QR re-assigns the task to themselves and reopens it as an SBQ
+        # rework so they can fix the prompt / metadata in the tasker workspace.
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "status": "SBQ_TASK",
+            "step": "METADATA",
+            "tasker_id": str(user["_id"]),
+            "tasker_email": user["email"],
+            "tasker_name": user.get("name", ""),
+            "qr_reviewer_id": user["_id"],
+            "qr_reviewer_email": user["email"],
+            "qr_remarks": body.remarks or "Picked up by QR for rework",
+            "linter_result": None,
+            "bypass_requested": False,
+            "bypass_status": None,
+            "self_assigned_by_qr": True,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }})
+        await log_audit(
+            user["_id"], user["email"], "TASK_SENT_TO_SELF",
+            f"Task {task_id} reassigned to {user['email']} for rework",
+        )
+        await notify_user(
+            user["_id"],
+            kind="task_self_assigned",
+            title="Task assigned to you",
+            message="You picked up this task for rework. Open the workspace to continue.",
+            link=f"/workspace?task={task_id}",
+            task_id=task_id,
+        )
+        return {"message": "Task assigned to you for rework", "link": f"/workspace?task={task_id}"}
+
     raise HTTPException(status_code=400, detail="Invalid action")
+
+
+# ══════════════════════════════════════════════════════
+#  NOTIFICATIONS  (one inbox per user)
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/notifications")
+async def list_notifications(limit: int = 30, user=Depends(current_user_dep)):
+    """Return the current user's most recent notifications + unread count."""
+    items = await db.notifications.find(
+        {"user_id": str(user["_id"])}, {"_id": 0}
+    ).sort("created_at", -1).limit(limit).to_list(limit)
+    unread = await db.notifications.count_documents({"user_id": str(user["_id"]), "read": False})
+    return {"items": items, "unread": unread}
+
+
+@api_router.post("/notifications/{notif_id}/read")
+async def mark_notification_read(notif_id: str, user=Depends(current_user_dep)):
+    res = await db.notifications.update_one(
+        {"id": notif_id, "user_id": str(user["_id"])},
+        {"$set": {"read": True}},
+    )
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return {"message": "Marked read"}
+
+
+@api_router.post("/notifications/read-all")
+async def mark_all_read(user=Depends(current_user_dep)):
+    res = await db.notifications.update_many(
+        {"user_id": str(user["_id"]), "read": False},
+        {"$set": {"read": True}},
+    )
+    return {"marked": res.modified_count}
 
 
 # ══════════════════════════════════════════════════════
