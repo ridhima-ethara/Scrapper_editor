@@ -937,84 +937,37 @@ async def auto_next_task(body: TaskAssignRequest, user=Depends(tasker_dep)):
     task_doc.pop("_id", None)
     return {"task": task_doc, "message": "Next task assigned"}
 
-# Relevance validation for task submission
-_STEM_SUFFIXES = ("ations", "ation", "ings", "ies", "ied", "ing", "ers", "ions", "ion", "ed", "es", "s")
-
-
-def _tokenize_for_relevance(text: str) -> set[str]:
-    """Lowercase, strip punctuation, drop short noise tokens."""
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
-    return {t for t in cleaned.split() if len(t) >= 4}
-
-
-def _stem(token: str) -> str:
-    """Lightweight English stemmer — strips common plural / tense suffixes.
-
-    Long enough to differentiate words but tolerant of impacts/impact,
-    collisions/collide, crashing/crashed/crash, etc.
-    """
-    for suf in _STEM_SUFFIXES:
-        if token.endswith(suf) and len(token) - len(suf) >= 4:
-            return token[:-len(suf)]
-    return token
-
-
-def _stem_prefix(token: str, n: int = 4) -> str:
-    """First N chars of the stem — used as a fuzzy match key.
-
-    e.g. impact / impacts / impacting → 'impa'
-         collide / colliding / collisions → 'coll'
-    """
-    return _stem(token)[:n]
-
-
+# Relevance validation for task submission# Relevance validation for task submission
+# NOTE: The "prompt keyword overlap with subcategory" rule was removed — it
+# was producing false negatives even with stem-prefix matching (e.g. a
+# perfectly valid prompt about "vehicle crashing into barrier" wouldn't
+# overlap with the subcategory token "impacts/collisions" in some cases).
+# Taskers are human reviewers; relevance is judged downstream at QR review.
+# This endpoint now only enforces hard gates that have a deterministic answer.
 @api_router.post("/tasks/{task_id}/validate-relevance")
 async def validate_relevance(task_id: str, user=Depends(tasker_dep)):
-    """Check video/prompt relevance to category before submission.
-
-    Uses prefix-stem matching so plurals, tenses, and punctuation don't
-    falsely reject valid prompts (e.g. 'collide' against 'collisions').
-    """
+    """Pre-submission validation. Returns hard-gate failures only."""
     task = await db.tasks.find_one({"id": task_id})
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
     issues = []
 
-    prompt = task.get("prompt", "")
-    topic = task.get("topic", "")
-    subcategory = task.get("subcategory", "")
-    description = task.get("description", "")
-
-    # Build the keyword pool from subcategory + description, then reduce to stem-prefixes.
-    sub_tokens = _tokenize_for_relevance(subcategory.replace("&", " "))
-    desc_tokens = _tokenize_for_relevance(description)
-    keyword_prefixes = {_stem_prefix(t) for t in (sub_tokens | desc_tokens)}
-
-    # Match against the combined prompt + topic surface — either one can carry the signal.
-    surface_tokens = _tokenize_for_relevance(f"{prompt} {topic}")
-    surface_prefixes = {_stem_prefix(t) for t in surface_tokens}
-
-    if keyword_prefixes and not (keyword_prefixes & surface_prefixes):
-        issues.append({
-            "type": "RELEVANCE",
-            "message": (
-                f"Prompt/topic doesn't appear to reference '{subcategory}'. "
-                f"Try mentioning one of: {', '.join(sorted(sub_tokens)) or subcategory}."
-            ),
-        })
-
-    # Check for duplicate video usage
-    dup = await db.tasks.count_documents({"video_id": task.get("video_id"), "status": "APPROVED", "id": {"$ne": task_id}})
+    # Duplicate video usage — same clip already approved on another task
+    dup = await db.tasks.count_documents({
+        "video_id": task.get("video_id"),
+        "status": "APPROVED",
+        "id": {"$ne": task_id},
+    })
     if dup > 0:
         issues.append({"type": "DUPLICATE", "message": "This video has already been approved in another task."})
 
-    # Duration check
+    # Duration must be inside the 8-15 s window
     dur = task.get("trimmed_duration", 0)
     if dur and (dur < 8 or dur > 15):
         issues.append({"type": "DURATION", "message": f"Trimmed duration {dur:.1f}s is outside 8-15s range."})
 
-    # Cached video check
+    # Cached clip must exist on disk
     if not task.get("trimmed_path") or not os.path.exists(task.get("trimmed_path", "")):
         issues.append({"type": "VIDEO", "message": "Trimmed video not cached. Please trim and download first."})
 
