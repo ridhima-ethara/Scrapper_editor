@@ -14,35 +14,48 @@ os.makedirs(TRIMMED_DIR, exist_ok=True)
 
 
 async def download_video(video_id, youtube_url):
-    """Download video via yt-dlp. Returns local file path."""
+    """Download video via yt-dlp with impersonation + EJS solver. Returns local file path."""
     output_path = os.path.join(DOWNLOADS_DIR, f"{video_id}.mp4")
     if os.path.exists(output_path):
         return output_path
 
+    # Also check for other extensions from previous downloads
+    for ext in ['.mkv', '.webm']:
+        alt = os.path.join(DOWNLOADS_DIR, f"{video_id}{ext}")
+        if os.path.exists(alt):
+            return alt
+
+    # Use yt-dlp output template that handles extension auto-detection
+    outtmpl = os.path.join(DOWNLOADS_DIR, f"{video_id}.%(ext)s")
+
+    env = os.environ.copy()
+    env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
+
     cmd = [
         "/root/.venv/bin/yt-dlp",
-        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "-o", output_path,
-        "--no-warnings",
-        "--quiet",
+        "--impersonate", "chrome",
+        "--remote-components", "ejs:github",
+        "-f", "best[height<=720]/best",
+        "-o", outtmpl,
         "--no-playlist",
+        "--no-warnings",
         youtube_url
     ]
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=env
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
-        if proc.returncode == 0 and os.path.exists(output_path):
-            logger.info(f"Downloaded video {video_id} to {output_path}")
-            return output_path
-        # Check if yt-dlp used a different extension
-        for ext in ['.mkv', '.webm']:
-            alt_path = os.path.join(DOWNLOADS_DIR, f"{video_id}{ext}")
-            if os.path.exists(alt_path):
-                logger.info(f"Downloaded video {video_id} to {alt_path}")
-                return alt_path
-        logger.error(f"Download failed for {video_id}: {stderr.decode()[:200]}")
+
+        # Find downloaded file (could be mp4, mkv, webm)
+        for ext in ['.mp4', '.mkv', '.webm']:
+            fpath = os.path.join(DOWNLOADS_DIR, f"{video_id}{ext}")
+            if os.path.exists(fpath):
+                logger.info(f"Downloaded video {video_id} to {fpath} ({os.path.getsize(fpath)} bytes)")
+                return fpath
+
+        logger.error(f"Download failed for {video_id}: {stderr.decode()[:300]}")
         return None
     except asyncio.TimeoutError:
         logger.error(f"Download timed out for {video_id}")

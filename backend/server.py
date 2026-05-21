@@ -4,6 +4,10 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
+# Ensure deno is in PATH for yt-dlp EJS solver
+import os as _os
+_os.environ["PATH"] = f"/root/.deno/bin:{_os.environ.get('PATH', '')}"
+
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
@@ -545,6 +549,8 @@ async def review_video(task_id: str, body: VideoReviewAction, user=Depends(taske
 async def _background_download(task_id, video_id, youtube_url):
     """Background task to download video after approval."""
     try:
+        logger.info(f"Starting background download for task {task_id}, video {video_id}")
+        await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "downloading"}})
         local_path = await download_video(video_id, youtube_url)
         if local_path:
             await db.tasks.update_one({"id": task_id}, {"$set": {
@@ -552,12 +558,13 @@ async def _background_download(task_id, video_id, youtube_url):
                 "local_path": local_path,
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }})
-            logger.info(f"Background download complete for task {task_id}")
+            logger.info(f"Background download complete for task {task_id}: {local_path}")
         else:
             await db.tasks.update_one({"id": task_id}, {"$set": {
                 "download_status": "failed",
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }})
+            logger.error(f"Background download failed for task {task_id}")
     except Exception as e:
         logger.error(f"Background download error for {task_id}: {e}")
         await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})

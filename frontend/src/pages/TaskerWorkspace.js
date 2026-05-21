@@ -69,6 +69,42 @@ export default function TaskerWorkspace() {
     else api.get("/videos/categories").then(r => setCategoriesData(r.data)).catch(() => {});
   }, [taskId, loadTask]);
 
+  // Poll download status when on TRIM step and download not complete
+  useEffect(() => {
+    if (!task || task.step !== "TRIM" || task.download_status === "completed") return;
+    const interval = setInterval(async () => {
+      try {
+        const { data } = await api.get(`/tasks/${task.id}/download-status`);
+        if (data.download_status === "completed" || data.download_status === "failed") {
+          loadTask(task.id);
+        }
+      } catch {}
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [task?.id, task?.step, task?.download_status, loadTask]);
+
+  // Poll drive upload status after trimming
+  useEffect(() => {
+    if (!task || !task.trimmed_duration || task.drive_link) return;
+    const interval = setInterval(async () => {
+      try {
+        const { data } = await api.get(`/tasks/${task.id}/drive-status`);
+        if (data.ready) loadTask(task.id);
+      } catch {}
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [task?.id, task?.trimmed_duration, task?.drive_link, loadTask]);
+
+  const retryDownload = async () => {
+    setLoading(true); setError("");
+    try {
+      await api.post(`/tasks/${task.id}/review`, { action: "approve" });
+      setSuccess("Retrying download...");
+      loadTask(task.id);
+    } catch (err) { setError("Retry failed. The video may be unavailable."); }
+    finally { setLoading(false); }
+  };
+
   const assignTask = async (e) => {
     e.preventDefault();
     setLoading(true); setError("");
@@ -315,11 +351,41 @@ export default function TaskerWorkspace() {
                 </div>
               </div>
 
-              <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15}
-                className="w-full bg-teal-600 text-white hover:bg-teal-500 rounded-lg font-semibold text-sm px-4 py-2.5 disabled:opacity-40 flex items-center justify-center gap-2 transition-all shadow-lg shadow-teal-500/10">
+              <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15 || task.download_status === "downloading"}
+                className="w-full bg-teal-600 text-white hover:bg-teal-500 rounded-xl font-bold text-sm px-4 py-3 disabled:opacity-40 flex items-center justify-center gap-2 transition-all shadow-lg shadow-teal-500/10">
                 {loading ? <Spinner size={14} className="animate-spin" /> : <Scissors size={14} />}
                 Save Trim & Upload to Drive
               </button>
+
+              {/* Download / Drive Status */}
+              {task.download_status === "downloading" && (
+                <div className="flex items-center gap-2 bg-amber-500/5 border border-amber-500/15 rounded-xl px-4 py-3">
+                  <Spinner size={14} className="animate-spin text-amber-400" />
+                  <span className="text-xs text-amber-300">Downloading video from YouTube... This may take 1-2 minutes.</span>
+                </div>
+              )}
+              {task.download_status === "failed" && (
+                <div className="bg-red-500/5 border border-red-500/15 rounded-xl px-4 py-3 space-y-2">
+                  <p className="text-xs text-red-300">Download failed. The video may be DRM-protected or unavailable.</p>
+                  <button onClick={retryDownload} disabled={loading}
+                    className="text-xs text-teal-400 hover:text-teal-300 underline">Retry Download</button>
+                </div>
+              )}
+              {task.download_status === "completed" && !task.drive_link && task.trimmed_duration && (
+                <div className="flex items-center gap-2 bg-teal-500/5 border border-teal-500/15 rounded-xl px-4 py-3">
+                  <Spinner size={14} className="animate-spin text-teal-400" />
+                  <span className="text-xs text-teal-300">Uploading trimmed clip to Google Drive...</span>
+                </div>
+              )}
+              {task.drive_link && (
+                <div className="bg-emerald-500/5 border border-emerald-500/15 rounded-xl px-4 py-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle size={14} className="text-emerald-400" weight="fill" />
+                    <span className="text-xs text-emerald-300">Uploaded to Drive</span>
+                  </div>
+                  <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-xs text-teal-400 hover:underline">View on Drive</a>
+                </div>
+              )}
             </div>
           )}
         </div>
