@@ -3,6 +3,7 @@ import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
 import { formatApiError } from "@/lib/utils";
 import { useSearchParams, useNavigate } from "react-router-dom";
+import TimelineSlider from "@/components/TimelineSlider";
 import {
   Scissors, PaperPlaneRight, CheckCircle, XCircle, Warning,
   ArrowRight, Spinner, MagnifyingGlass, ArrowCounterClockwise,
@@ -119,7 +120,7 @@ export default function TaskerWorkspace() {
     setLoading(true); setError(""); setSuccess("");
     try {
       await api.post(`/tasks/${task.id}/review`, { action, reject_reason: rejectReason, reject_comment: rejectComment });
-      if (action === "approve") { setSuccess("Video approved! Downloading..."); loadTask(task.id); }
+      if (action === "approve") { setSuccess("Video approved! Set your trim points."); loadTask(task.id); }
       else { setSuccess("Video rejected."); setTimeout(() => navigate("/"), 1500); }
       setShowReject(false);
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
@@ -296,82 +297,77 @@ export default function TaskerWorkspace() {
 
           {/* TRIM controls */}
           {step === "TRIM" && (
-            <div className="bg-[#0A0A0A] border-t border-[#151919] px-4 py-4 space-y-3">
+            <div className="bg-[#0A0A0A] border-t border-[#151919] px-4 py-4 space-y-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Scissors size={14} className="text-teal-400" />
                   <span className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold">Trim Controls</span>
                 </div>
                 <span className={`font-mono text-sm font-bold ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "text-emerald-400" : "text-red-400"}`}>
-                  {trimmedDuration.toFixed(1)}s
+                  {trimmedDuration.toFixed(1)}s {trimmedDuration < 8 ? "(min 8s)" : trimmedDuration > 15 ? "(max 15s)" : ""}
                 </span>
               </div>
 
-              {/* Slider */}
-              <div className="relative h-10 bg-[#080808] rounded-lg border border-[#1A2222] overflow-hidden">
-                <div className="absolute top-0 bottom-0 bg-teal-500/20 border-l-2 border-r-2 border-teal-500"
-                  style={{ left: `${(trimStart / (task.duration || 1)) * 100}%`, width: `${((trimEnd - trimStart) / (task.duration || 1)) * 100}%` }} />
-                <input data-testid="trim-slider-start" type="range" min={0} max={task.duration || 100} step={0.1} value={trimStart}
-                  onChange={e => { const v = parseFloat(e.target.value); if (v < trimEnd) setTrimStart(v); }}
-                  className="absolute inset-0 w-full h-full cursor-pointer z-10" />
-              </div>
-              <div className="flex justify-between text-[9px] font-mono text-slate-600">
-                <span>0s</span><span>{((task.duration || 0) / 2).toFixed(0)}s</span><span>{(task.duration || 0).toFixed(0)}s</span>
-              </div>
+              {/* Timeline Slider — synced bidirectionally with inputs */}
+              <TimelineSlider
+                duration={task.duration || 60}
+                start={trimStart}
+                end={trimEnd}
+                onStartChange={setTrimStart}
+                onEndChange={setTrimEnd}
+              />
 
-              {/* Inputs */}
+              {/* Precise Inputs — synced with slider */}
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="text-[10px] text-slate-500 mb-1 block">Start (s)</label>
+                  <label className="text-[10px] text-slate-500 mb-1 block font-semibold">Start (seconds)</label>
                   <input data-testid="trim-start" type="number" step="0.1" min={0} max={task.duration} value={trimStart}
-                    onChange={e => setTrimStart(parseFloat(e.target.value) || 0)}
-                    className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2 focus:outline-none focus:ring-1 focus:ring-teal-500" />
+                    onChange={e => { const v = parseFloat(e.target.value) || 0; if (v >= 0 && v < trimEnd - 0.5) setTrimStart(v); }}
+                    className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-teal-500" />
                 </div>
                 <div>
-                  <label className="text-[10px] text-slate-500 mb-1 block">End (s)</label>
+                  <label className="text-[10px] text-slate-500 mb-1 block font-semibold">End (seconds)</label>
                   <input data-testid="trim-end" type="number" step="0.1" min={0} max={task.duration} value={trimEnd}
-                    onChange={e => setTrimEnd(parseFloat(e.target.value) || 0)}
-                    className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2 focus:outline-none focus:ring-1 focus:ring-teal-500" />
+                    onChange={e => { const v = parseFloat(e.target.value) || 0; if (v > trimStart + 0.5 && v <= (task.duration || 1000)) setTrimEnd(v); }}
+                    className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-teal-500" />
                 </div>
                 <div>
-                  <label className="text-[10px] text-slate-500 mb-1 block">Duration</label>
-                  <div className={`w-full border rounded-lg text-sm font-mono px-3 py-2 ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/5" : "border-red-500/40 text-red-400 bg-red-500/5"}`}>
+                  <label className="text-[10px] text-slate-500 mb-1 block font-semibold">Clip Duration</label>
+                  <div className={`w-full border rounded-lg text-sm font-mono px-3 py-2.5 text-center font-bold ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/5" : "border-red-500/40 text-red-400 bg-red-500/5"}`}>
                     {trimmedDuration.toFixed(1)}s
                   </div>
                 </div>
               </div>
 
               {/* Preview */}
-              <div className="bg-[#080808] border border-[#1A2222] rounded-lg p-2">
-                <p className="text-[10px] text-slate-500 mb-1.5">Preview ({trimStart.toFixed(1)}s → {trimEnd.toFixed(1)}s)</p>
+              <div className="bg-[#080808] border border-[#1A2222] rounded-xl p-3">
+                <p className="text-[10px] text-slate-500 mb-2 font-semibold">Trimmed Preview ({trimStart.toFixed(1)}s → {trimEnd.toFixed(1)}s)</p>
                 <div className="aspect-video rounded-lg overflow-hidden">
-                  <iframe data-testid="trimmed-preview"
+                  <iframe data-testid="trimmed-preview" key={`${Math.floor(trimStart)}-${Math.floor(trimEnd)}`}
                     src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(trimStart)}&end=${Math.floor(trimEnd)}`}
                     className="w-full h-full" allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen title="Preview" />
                 </div>
               </div>
 
-              <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15 || task.download_status === "downloading"}
+              <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15}
                 className="w-full bg-teal-600 text-white hover:bg-teal-500 rounded-xl font-bold text-sm px-4 py-3 disabled:opacity-40 flex items-center justify-center gap-2 transition-all shadow-lg shadow-teal-500/10">
                 {loading ? <Spinner size={14} className="animate-spin" /> : <Scissors size={14} />}
-                Save Trim & Upload to Drive
+                Save Trim, Download Clip & Upload to Drive
               </button>
 
-              {/* Download / Drive Status */}
+              {/* Status indicators */}
               {task.download_status === "downloading" && (
                 <div className="flex items-center gap-2 bg-amber-500/5 border border-amber-500/15 rounded-xl px-4 py-3">
                   <Spinner size={14} className="animate-spin text-amber-400" />
-                  <span className="text-xs text-amber-300">Downloading video from YouTube... This may take 1-2 minutes.</span>
+                  <span className="text-xs text-amber-300">Downloading trimmed clip & uploading to Drive... (1-2 min)</span>
                 </div>
               )}
               {task.download_status === "failed" && (
-                <div className="bg-red-500/5 border border-red-500/15 rounded-xl px-4 py-3 space-y-2">
-                  <p className="text-xs text-red-300">Download failed. The video may be DRM-protected or unavailable.</p>
-                  <button onClick={retryDownload} disabled={loading}
-                    className="text-xs text-teal-400 hover:text-teal-300 underline">Retry Download</button>
+                <div className="bg-red-500/5 border border-red-500/15 rounded-xl px-4 py-3">
+                  <p className="text-xs text-red-300">Download failed. Try adjusting trim points or retry.</p>
                 </div>
               )}
-              {task.download_status === "completed" && !task.drive_link && task.trimmed_duration && (
+              {task.download_status === "completed" && !task.drive_link && (
                 <div className="flex items-center gap-2 bg-teal-500/5 border border-teal-500/15 rounded-xl px-4 py-3">
                   <Spinner size={14} className="animate-spin text-teal-400" />
                   <span className="text-xs text-teal-300">Uploading trimmed clip to Google Drive...</span>

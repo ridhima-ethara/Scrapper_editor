@@ -516,14 +516,11 @@ async def review_video(task_id: str, body: VideoReviewAction, user=Depends(taske
     if body.action == "approve":
         await db.tasks.update_one({"id": task_id}, {"$set": {
             "step": "TRIM",
-            "download_status": "downloading",
             "updated_at": datetime.now(timezone.utc).isoformat()
         }})
         await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "APPROVED"}})
         await log_audit(user["_id"], user["email"], "VIDEO_APPROVED", f"Video {task['video_id']} approved")
-        # Start background download
-        asyncio.create_task(_background_download(task_id, task["video_id"], task["youtube_url"]))
-        return {"message": "Video approved, downloading in background. Proceed to trimming."}
+        return {"message": "Video approved. Set trim points and save to download the clip."}
 
     elif body.action == "reject":
         await db.tasks.update_one({"id": task_id}, {"$set": {
@@ -578,7 +575,7 @@ async def get_download_status(task_id: str, user=Depends(current_user_dep)):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0, "download_status": 1, "local_path": 1})
     return {"download_status": task.get("download_status", "pending") if task else "pending", "has_local": bool(task.get("local_path")) if task else False}
 
-# Step 2: Video Trimming
+# Step 2: Video Trimming — downloads only the trimmed section via yt-dlp --download-sections
 @api_router.post("/tasks/{task_id}/trim")
 async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
     task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
@@ -593,16 +590,22 @@ async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
         "trim_start": body.trim_start,
         "trim_end": body.trim_end,
         "trimmed_duration": trimmed_duration,
+        "download_status": "downloading",
+        "drive_link": None,
+        "drive_file_id": None,
         "step": "METADATA",
         "updated_at": datetime.now(timezone.utc).isoformat()
     }})
     await log_audit(user["_id"], user["email"], "VIDEO_TRIMMED", f"Task {task_id}: {body.trim_start}s - {body.trim_end}s")
 
-    # Background: FFmpeg trim + Drive upload
-    if task.get("local_path"):
-        asyncio.create_task(_background_trim_and_upload(task_id, task["video_id"], task["local_path"], body.trim_start, body.trim_end, task.get("category", "")))
+    # Background: download trimmed section + upload to Drive
+    asyncio.create_task(_background_section_download_and_upload(
+        task_id, task["video_id"], task["youtube_url"],
+        body.trim_start, body.trim_end, task.get("category", ""),
+        user["_id"]
+    ))
 
-    return {"message": "Trim saved", "trimmed_duration": trimmed_duration}
+    return {"message": "Trim saved. Downloading clip & uploading to Drive...", "trimmed_duration": trimmed_duration}
 
 @api_router.get("/tasks/{task_id}/drive-status")
 async def get_drive_upload_status(task_id: str, user=Depends(current_user_dep)):
@@ -617,25 +620,86 @@ async def get_drive_upload_status(task_id: str, user=Depends(current_user_dep)):
         "ready": bool(task.get("drive_link"))
     }
 
-async def _background_trim_and_upload(task_id, video_id, local_path, trim_start, trim_end, category):
-    """Background: trim with FFmpeg, then upload trimmed clip to Drive."""
+async def _background_section_download_and_upload(task_id, video_id, youtube_url, trim_start, trim_end, category, user_id):
+    """Download only the trimmed section via yt-dlp --download-sections, then upload to Drive.
+    Uses unique paths per task_id for concurrent user safety."""
+    import os as _os
+    trimmed_dir = "/app/backend/trimmed"
+    _os.makedirs(trimmed_dir, exist_ok=True)
+    # Unique file per task to avoid conflicts between concurrent users
+    output_path = os.path.join(trimmed_dir, f"{task_id}_{video_id}.mp4")
+
+    env = os.environ.copy()
+    env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
+
+    section_arg = f"*{int(trim_start)}-{int(trim_end)}"
+    cmd = [
+        "/root/.venv/bin/yt-dlp",
+        "--impersonate", "chrome",
+        "--remote-components", "ejs:github",
+        "--download-sections", section_arg,
+        "-f", "best[height<=720]/best",
+        "-o", output_path,
+        "--no-playlist",
+        "--force-overwrites",
+        youtube_url
+    ]
+
     try:
-        trimmed_path = await trim_video_ffmpeg(local_path, video_id, trim_start, trim_end)
-        if trimmed_path:
-            await db.tasks.update_one({"id": task_id}, {"$set": {"trimmed_path": trimmed_path}})
+        logger.info(f"[Task {task_id}] Downloading section {trim_start}s-{trim_end}s of {video_id}")
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+
+        # yt-dlp may add extension suffix, check multiple
+        found_path = None
+        for candidate in [output_path, output_path.replace('.mp4', '.mkv'), output_path.replace('.mp4', '.webm')]:
+            if os.path.exists(candidate) and os.path.getsize(candidate) > 1000:
+                found_path = candidate
+                break
+
+        if not found_path:
+            # Also check with section suffix pattern yt-dlp may add
+            import glob
+            matches = glob.glob(os.path.join(trimmed_dir, f"{task_id}_{video_id}*"))
+            for m in matches:
+                if os.path.getsize(m) > 1000:
+                    found_path = m
+                    break
+
+        if found_path:
+            logger.info(f"[Task {task_id}] Section downloaded: {found_path} ({os.path.getsize(found_path)} bytes)")
+            await db.tasks.update_one({"id": task_id}, {"$set": {
+                "download_status": "completed",
+                "trimmed_path": found_path,
+                "local_path": found_path,
+            }})
+
             # Upload to Drive
-            folder_name = f"EtharaAI_{category}" if category else "EtharaAI_Videos"
-            filename = f"{video_id}_trim_{trim_start}s_{trim_end}s.mp4"
-            file_id, drive_link = await upload_to_drive(db, trimmed_path, filename, folder_name)
+            filename = f"{video_id}_trim_{int(trim_start)}s_{int(trim_end)}s.mp4"
+            file_id, drive_link = await upload_to_drive(db, found_path, filename)
             if drive_link:
                 await db.tasks.update_one({"id": task_id}, {"$set": {
                     "drive_file_id": file_id,
                     "drive_link": drive_link,
                     "updated_at": datetime.now(timezone.utc).isoformat()
                 }})
-                logger.info(f"Trimmed + uploaded task {task_id} to Drive: {drive_link}")
+                logger.info(f"[Task {task_id}] Uploaded to Drive: {drive_link}")
+            else:
+                logger.error(f"[Task {task_id}] Drive upload failed")
+                await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "drive_failed"}})
+        else:
+            stderr_text = stderr.decode()[:500] if stderr else "unknown"
+            logger.error(f"[Task {task_id}] Section download failed: {stderr_text}")
+            await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+
+    except asyncio.TimeoutError:
+        logger.error(f"[Task {task_id}] Section download timed out (300s)")
+        await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
     except Exception as e:
-        logger.error(f"Trim/upload error for {task_id}: {e}")
+        logger.error(f"[Task {task_id}] Section download error: {e}")
+        await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
 
 # Step 3: Metadata Form
 @api_router.post("/tasks/{task_id}/metadata")
