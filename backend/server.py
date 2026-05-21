@@ -597,6 +597,19 @@ async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
 
     return {"message": "Trim saved", "trimmed_duration": trimmed_duration}
 
+@api_router.get("/tasks/{task_id}/drive-status")
+async def get_drive_upload_status(task_id: str, user=Depends(current_user_dep)):
+    """Poll for Drive upload completion after trim."""
+    task = await db.tasks.find_one({"id": task_id})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {
+        "drive_link": task.get("drive_link"),
+        "drive_file_id": task.get("drive_file_id"),
+        "trimmed_path": bool(task.get("trimmed_path")),
+        "ready": bool(task.get("drive_link"))
+    }
+
 async def _background_trim_and_upload(task_id, video_id, local_path, trim_start, trim_end, category):
     """Background: trim with FFmpeg, then upload trimmed clip to Drive."""
     try:
@@ -646,10 +659,12 @@ async def lint_prompt(task_id: str, body: PromptSubmit, user=Depends(tasker_dep)
         raise HTTPException(status_code=404, detail="Task not found")
 
     errors = []
-    # Word count validation (200 word limit)
+    # Word count validation (5-180 words)
     words = body.prompt.split()
-    if len(words) > 200:
-        errors.append({"type": "WORD_LIMIT", "message": f"Prompt exceeds 200 word limit ({len(words)} words)"})
+    if len(words) < 5:
+        errors.append({"type": "WORD_LIMIT", "message": f"Prompt too short ({len(words)} words). Minimum 5 words required."})
+    if len(words) > 180:
+        errors.append({"type": "WORD_LIMIT", "message": f"Prompt exceeds 180 word limit ({len(words)} words)"})
 
     errors.extend(run_prompt_linter(body.prompt))
     passed = len(errors) == 0
@@ -741,14 +756,23 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
     if not task.get("prompt") or not task.get("topic"):
         raise HTTPException(status_code=400, detail="Cannot submit: prompt and topic are required")
 
-    # 200 word limit
+    # 5-180 word limit
     word_count = len(task.get("prompt", "").split())
-    if word_count > 200:
-        raise HTTPException(status_code=400, detail=f"Prompt exceeds 200 word limit ({word_count} words)")
+    if word_count < 5:
+        raise HTTPException(status_code=400, detail=f"Prompt too short ({word_count} words). Minimum 5 words required.")
+    if word_count > 180:
+        raise HTTPException(status_code=400, detail=f"Prompt exceeds 180 word limit ({word_count} words)")
+
+    # Require Drive link
+    if not task.get("drive_link"):
+        raise HTTPException(status_code=400, detail="Cannot submit: video must be trimmed and uploaded to Drive first")
 
     await db.tasks.update_one({"id": task_id}, {"$set": {
         "status": "SUBMITTED",
         "step": "QR_REVIEW",
+        "word_count": word_count,
+        "video_file": task.get("video_id", ""),
+        "duration_seconds": task.get("trimmed_duration", 0),
         "submitted_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }})
@@ -844,6 +868,50 @@ async def auto_next_task(body: TaskAssignRequest, user=Depends(tasker_dep)):
     task_doc.pop("_id", None)
     return {"task": task_doc, "message": "Next task assigned"}
 
+# Relevance validation for task submission
+@api_router.post("/tasks/{task_id}/validate-relevance")
+async def validate_relevance(task_id: str, user=Depends(tasker_dep)):
+    """Check video/prompt relevance to category before submission."""
+    task = await db.tasks.find_one({"id": task_id})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    issues = []
+    prompt = task.get("prompt", "").lower()
+    topic = task.get("topic", "").lower()
+    category = task.get("category", "").lower()
+    subcategory = task.get("subcategory", "").lower()
+    description = task.get("description", "").lower()
+
+    # Check prompt has some relation to category/subcategory keywords
+    sub_words = set(subcategory.replace("&", "").replace("-", " ").split())
+    desc_words = set(description.replace(",", "").replace("—", " ").replace("–", " ").split())
+    key_words = sub_words | {w for w in desc_words if len(w) > 3}
+    prompt_words = set(prompt.split())
+    overlap = key_words & prompt_words
+    if len(overlap) < 1 and len(key_words) > 0:
+        issues.append({"type": "RELEVANCE", "message": f"Prompt may not be relevant to '{subcategory}'. Consider mentioning key terms."})
+
+    # Check topic relevance
+    if topic and not any(w in topic for w in sub_words if len(w) > 3):
+        issues.append({"type": "RELEVANCE", "message": f"Topic may not match subcategory '{subcategory}'."})
+
+    # Check for duplicate video usage
+    dup = await db.tasks.count_documents({"video_id": task.get("video_id"), "status": "APPROVED", "id": {"$ne": task_id}})
+    if dup > 0:
+        issues.append({"type": "DUPLICATE", "message": "This video has already been approved in another task."})
+
+    # Duration check
+    dur = task.get("trimmed_duration", 0)
+    if dur and (dur < 8 or dur > 15):
+        issues.append({"type": "DURATION", "message": f"Trimmed duration {dur:.1f}s is outside 8-15s range."})
+
+    # Drive link check
+    if not task.get("drive_link"):
+        issues.append({"type": "DRIVE", "message": "No Drive link. Video must be trimmed and uploaded."})
+
+    return {"issues": issues, "passed": len(issues) == 0}
+
 # QR Grammar Check using language_tool_python
 @api_router.post("/qr/grammar-check")
 async def grammar_check(request: Request, user=Depends(qr_dep)):
@@ -896,11 +964,42 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
             "qr_reviewer_id": user["_id"],
             "qr_reviewer_email": user["email"],
             "qr_remarks": body.remarks,
+            "prompt_qc_status": "APPROVED",
+            "task_qc_status": "APPROVED",
             "approved_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat()
         }})
+        # Save full approved video record
+        approved_record = {
+            "task_id": task_id,
+            "video_id": task.get("video_id", ""),
+            "video_file": task.get("video_id", ""),
+            "youtube_url": task.get("youtube_url", ""),
+            "title": task.get("title", ""),
+            "category": task.get("category", ""),
+            "subcategory": task.get("subcategory", ""),
+            "description": task.get("description", ""),
+            "topic": task.get("topic", ""),
+            "prompt": task.get("prompt", ""),
+            "style": task.get("style", ""),
+            "word_count": len(task.get("prompt", "").split()),
+            "duration_seconds": task.get("trimmed_duration", 0),
+            "resolution": task.get("resolution", ""),
+            "fps": task.get("fps", 0),
+            "trim_start": task.get("trim_start", 0),
+            "trim_end": task.get("trim_end", 0),
+            "drive_link": task.get("drive_link", ""),
+            "drive_file_id": task.get("drive_file_id", ""),
+            "tasker_id": task.get("tasker_id", ""),
+            "tasker_email": task.get("tasker_email", ""),
+            "qr_reviewer_email": user["email"],
+            "prompt_qc_status": "APPROVED",
+            "task_qc_status": "APPROVED",
+            "approved_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.approved_videos.insert_one(approved_record)
         await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_completed": 1}})
-        await log_audit(user["_id"], user["email"], "TASK_APPROVED", f"Task {task_id} approved")
+        await log_audit(user["_id"], user["email"], "TASK_APPROVED", f"Task {task_id} approved, saved to approved_videos")
         return {"message": "Task approved"}
 
     elif body.action == "reject_prompt":

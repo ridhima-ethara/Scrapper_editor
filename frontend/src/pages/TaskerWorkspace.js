@@ -11,7 +11,8 @@ import {
 
 const REJECT_REASONS = ["Wrong Category", "Advertisement", "Watermark", "Copyright", "Not English", "Celebrity", "Poor Quality", "Multiple Cuts", "Other"];
 const STYLES = ["Exhaustive", "Precise", "Casual", "Narrative", "Creative", "Terse"];
-const MAX_WORDS = 200;
+const MAX_WORDS = 180;
+const MIN_WORDS = 5;
 
 export default function TaskerWorkspace() {
   const [searchParams] = useSearchParams();
@@ -48,6 +49,7 @@ export default function TaskerWorkspace() {
 
   const wordCount = prompt.trim().split(/\s+/).filter(Boolean).length;
   const overLimit = wordCount > MAX_WORDS;
+  const underLimit = wordCount < MIN_WORDS && wordCount > 0;
 
   const loadTask = useCallback(async (id) => {
     try {
@@ -150,12 +152,22 @@ export default function TaskerWorkspace() {
   };
 
   const submitTask = async () => {
-    if (overLimit) { setError(`Prompt exceeds ${MAX_WORDS} word limit`); return; }
+    if (overLimit || underLimit) { setError(`Prompt must be between ${MIN_WORDS} and ${MAX_WORDS} words (currently ${wordCount})`); return; }
+    if (!task.drive_link) { setError("Video must be trimmed and uploaded to Drive before submission"); return; }
+
+    // Run relevance validation
     setLoading(true); setError("");
     try {
+      const { data: rel } = await api.post(`/tasks/${task.id}/validate-relevance`);
+      if (!rel.passed) {
+        const msgs = rel.issues.map(i => i.message).join(" ");
+        setError(`Relevance issues: ${msgs}`);
+        setLoading(false);
+        return;
+      }
       await api.post(`/tasks/${task.id}/submit`);
       setSuccess("Submitted! Loading next task...");
-      setTimeout(() => autoNextTask(), 2000);
+      setTimeout(() => autoNextTask(), 1500);
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
     finally { setLoading(false); }
   };
@@ -221,7 +233,7 @@ export default function TaskerWorkspace() {
   if (!task) return <DashboardLayout title="Workspace"><div className="flex items-center justify-center h-64 text-slate-400"><Spinner size={20} className="animate-spin mr-2" /> Loading task...</div></DashboardLayout>;
 
   const step = task.step || "REVIEW";
-  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit;
+  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.drive_link;
   const trimmedDuration = trimEnd - trimStart;
 
   return (
@@ -439,14 +451,15 @@ export default function TaskerWorkspace() {
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold">Prompt *</label>
-                    <span className={`text-xs font-mono font-bold ${overLimit ? "text-red-400" : wordCount > 180 ? "text-amber-400" : "text-slate-500"}`}>
-                      {wordCount}/{MAX_WORDS} words
+                    <span className={`text-xs font-mono font-bold ${overLimit ? "text-red-400" : underLimit ? "text-amber-400" : wordCount > 160 ? "text-amber-400" : "text-slate-500"}`}>
+                      {wordCount}/{MAX_WORDS} words {underLimit ? `(min ${MIN_WORDS})` : ""}
                     </span>
                   </div>
                   <textarea data-testid="prompt-editor" value={prompt} onChange={e => setPrompt(e.target.value)} rows={5}
                     placeholder="Write a detailed prompt describing the video clip..."
                     className={`w-full bg-[#080808] border rounded-lg text-sm font-mono text-white p-3 focus:outline-none focus:ring-1 resize-none ${overLimit ? "border-red-500/50 focus:ring-red-500" : "border-[#1A2222] focus:ring-teal-500"}`} />
-                  {overLimit && <p className="text-xs text-red-400 mt-1">Exceeds 200 word limit. Please shorten your prompt.</p>}
+                  {overLimit && <p className="text-xs text-red-400 mt-1">Exceeds {MAX_WORDS} word limit.</p>}
+                  {underLimit && <p className="text-xs text-amber-400 mt-1">Minimum {MIN_WORDS} words required.</p>}
                 </div>
 
                 {step === "METADATA" && (
