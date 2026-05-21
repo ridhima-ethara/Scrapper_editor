@@ -631,87 +631,28 @@ async def serve_trimmed_video(task_id: str, user=Depends(current_user_dep)):
     return FileResponse(file_path, media_type="video/mp4", filename=f"trim_{task.get('video_id','clip')}.mp4")
 
 async def _background_section_download(task_id, video_id, youtube_url, trim_start, trim_end):
-    """Download full video, then FFmpeg-cut to trimmed section.
-    Two-step approach is more reliable than --download-sections which fails with HLS streams."""
-    trimmed_dir = "/app/backend/trimmed"
-    downloads_dir = "/app/backend/downloads"
-    os.makedirs(trimmed_dir, exist_ok=True)
-    os.makedirs(downloads_dir, exist_ok=True)
-
-    # Unique paths per task for concurrent safety
-    full_video_path = os.path.join(downloads_dir, f"{video_id}.%(ext)s")
-    trimmed_output = os.path.join(trimmed_dir, f"{task_id}_{video_id}.mp4")
-
-    env = os.environ.copy()
-    env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
-
+    """Download full video (with retry strategies), then FFmpeg-cut to trimmed section.
+    Cached locally — Drive upload happens on submit."""
     try:
-        # Step 1: Download full video (may already exist from cache)
-        import glob
-        existing = glob.glob(os.path.join(downloads_dir, f"{video_id}.*"))
-        existing = [f for f in existing if os.path.getsize(f) > 10000]
+        logger.info(f"[Task {task_id}] Starting download+trim for {video_id} ({trim_start}s-{trim_end}s)")
 
-        if existing:
-            full_path = existing[0]
-            logger.info(f"[Task {task_id}] Using cached full video: {full_path}")
-        else:
-            logger.info(f"[Task {task_id}] Downloading full video {video_id}")
-            cmd = [
-                "/root/.venv/bin/yt-dlp",
-                "--impersonate", "chrome",
-                "--remote-components", "ejs:github",
-                "-f", "best[height<=720]/best",
-                "-o", full_video_path,
-                "--no-playlist",
-                "--force-overwrites",
-                youtube_url
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+        # Step 1: Download full video (with cache + fallback strategies)
+        full_path = await download_video(video_id, youtube_url)
+        if not full_path:
+            await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+            return
 
-            # Find downloaded file
-            existing = glob.glob(os.path.join(downloads_dir, f"{video_id}.*"))
-            existing = [f for f in existing if os.path.getsize(f) > 10000]
-            if not existing:
-                logger.error(f"[Task {task_id}] Full video download failed")
-                await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
-                return
-            full_path = existing[0]
-            logger.info(f"[Task {task_id}] Full video downloaded: {full_path} ({os.path.getsize(full_path)} bytes)")
-
-        # Step 2: FFmpeg cut to trimmed section
-        duration = trim_end - trim_start
-        ffmpeg_cmd = [
-            "ffmpeg", "-y",
-            "-ss", str(trim_start),
-            "-i", full_path,
-            "-t", str(duration),
-            "-c:v", "libx264", "-c:a", "aac",
-            "-preset", "fast", "-movflags", "+faststart",
-            trimmed_output
-        ]
-        logger.info(f"[Task {task_id}] FFmpeg cutting {trim_start}s-{trim_end}s")
-        proc = await asyncio.create_subprocess_exec(
-            *ffmpeg_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-
-        if os.path.exists(trimmed_output) and os.path.getsize(trimmed_output) > 1000:
-            size_mb = os.path.getsize(trimmed_output) / (1024 * 1024)
-            logger.info(f"[Task {task_id}] Trimmed clip ready: {trimmed_output} ({size_mb:.1f} MB)")
+        # Step 2: FFmpeg trim
+        trimmed_path = await trim_video_ffmpeg(full_path, task_id, video_id, trim_start, trim_end)
+        if trimmed_path:
             await db.tasks.update_one({"id": task_id}, {"$set": {
                 "download_status": "completed",
-                "trimmed_path": trimmed_output,
+                "trimmed_path": trimmed_path,
             }})
+            logger.info(f"[Task {task_id}] Trim complete: {trimmed_path}")
         else:
-            logger.error(f"[Task {task_id}] FFmpeg trim failed: {stderr.decode()[:300]}")
             await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
 
-    except asyncio.TimeoutError:
-        logger.error(f"[Task {task_id}] Download/trim timed out")
-        await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
     except Exception as e:
         logger.error(f"[Task {task_id}] Download/trim error: {e}")
         await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
