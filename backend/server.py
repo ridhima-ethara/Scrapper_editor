@@ -37,6 +37,7 @@ from models import (
 )
 from cron_job import VideoCronJob
 from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, check_cookies_health, COOKIES_PATH
+from grammar import check_text as grammar_check_text, summarize as grammar_summarize, close_client as grammar_close_client
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
@@ -697,7 +698,23 @@ async def lint_prompt(task_id: str, body: PromptSubmit, user=Depends(tasker_dep)
     if len(words) > 180:
         errors.append({"type": "WORD_LIMIT", "message": f"Prompt exceeds 180 word limit ({len(words)} words)"})
 
+    # Heuristic checks (capitalization, placeholders, etc.)
     errors.extend(run_prompt_linter(body.prompt))
+
+    # Real grammar / spelling / punctuation check via LanguageTool API
+    gram = await grammar_check_text(body.prompt, max_issues=20)
+    if gram.get("error"):
+        # Service unreachable — log it but don't silently pass the prompt.
+        logger.warning("Grammar service error during lint task=%s: %s", task_id, gram["error"])
+        errors.append({"type": "GRAMMAR", "message": f"Grammar service unavailable: {gram['error']}"})
+    else:
+        errors.extend(gram.get("issues", []))
+        if gram.get("issues"):
+            logger.info(
+                "Lint task=%s grammar summary: %s",
+                task_id, grammar_summarize(gram["issues"])
+            )
+
     passed = len(errors) == 0
     linter_result = {"passed": passed, "errors": errors}
 
@@ -709,34 +726,32 @@ async def lint_prompt(task_id: str, body: PromptSubmit, user=Depends(tasker_dep)
     return linter_result
 
 def run_prompt_linter(prompt: str) -> list:
+    """Lightweight heuristic checks — runs in addition to (not instead of)
+    the LanguageTool grammar service.
+    """
     errors = []
     if not prompt or not prompt.strip():
         errors.append({"type": "PROMPT_QUALITY", "message": "Prompt cannot be empty"})
         return errors
 
-    # Grammar checks
     if not prompt[0].isupper():
         errors.append({"type": "GRAMMAR", "message": "Prompt should start with a capital letter"})
     if not prompt.strip().endswith('.'):
-        errors.append({"type": "GRAMMAR", "message": "Prompt should end with a period"})
+        errors.append({"type": "PUNCTUATION", "message": "Prompt should end with a period"})
 
-    # Sentence structure
     words = prompt.split()
     if len(words) < 5:
         errors.append({"type": "PROMPT_QUALITY", "message": "Prompt is too short. Minimum 5 words required."})
 
-    # Placeholder/gibberish detection
     gibberish_patterns = ["lorem ipsum", "test test", "asdf", "placeholder", "todo", "xxx", "yyy"]
     prompt_lower = prompt.lower()
     for pattern in gibberish_patterns:
         if pattern in prompt_lower:
             errors.append({"type": "PROMPT_QUALITY", "message": f"Prompt contains placeholder text: '{pattern}'"})
 
-    # Spelling basic check - repeated characters
     if re.search(r'(.)\1{3,}', prompt):
         errors.append({"type": "SPELLING", "message": "Prompt contains repeated characters"})
 
-    # Check for meaningful content
     if len(set(words)) < 3:
         errors.append({"type": "PROMPT_QUALITY", "message": "Prompt lacks meaningful variety in words"})
 
@@ -1005,33 +1020,41 @@ async def validate_relevance(task_id: str, user=Depends(tasker_dep)):
 
     return {"issues": issues, "passed": len(issues) == 0}
 
-# QR Grammar Check using language_tool_python
+# QR Grammar Check — uses LanguageTool HTTP API (Java-free, more reliable than local jar)
 @api_router.post("/qr/grammar-check")
 async def grammar_check(request: Request, user=Depends(qr_dep)):
     body = await request.json()
     prompt_text = body.get("prompt", "")
     if not prompt_text:
         raise HTTPException(status_code=400, detail="No prompt text provided")
-    try:
-        import language_tool_python
-        tool = language_tool_python.LanguageTool('en-US')
-        matches = tool.check(prompt_text)
-        issues = []
-        for m in matches[:20]:
-            issues.append({
-                "message": m.message,
-                "context": m.context,
-                "offset": m.offset,
-                "length": m.errorLength,
-                "rule": m.ruleId,
-                "category": m.category,
-                "replacements": m.replacements[:3] if m.replacements else []
-            })
-        tool.close()
-        return {"issues": issues, "total": len(matches), "passed": len(matches) == 0}
-    except Exception as e:
-        logger.error(f"Grammar check error: {e}")
-        return {"issues": [], "total": 0, "passed": True, "error": str(e)}
+
+    result = await grammar_check_text(prompt_text, max_issues=20)
+    if result.get("error"):
+        # Surface the failure instead of silently passing.
+        logger.warning("QR grammar check service error: %s", result["error"])
+
+    return {
+        "passed": result.get("passed", False),
+        "total": result.get("total", 0),
+        "issues": result.get("issues", []),
+        "summary": grammar_summarize(result.get("issues", [])),
+        "error": result.get("error"),
+    }
+
+
+# Diagnostic: confirms the grammar backend (LanguageTool API) is reachable.
+@api_router.get("/admin/grammar-health")
+async def grammar_health(user=Depends(admin_dep)):
+    probe = "This is a test sentance with a typo."
+    result = await grammar_check_text(probe)
+    healthy = result.get("error") is None and result.get("total", 0) > 0
+    return {
+        "healthy": healthy,
+        "probe": probe,
+        "detected_issues": result.get("total", 0),
+        "summary": grammar_summarize(result.get("issues", [])),
+        "error": result.get("error"),
+    }
 
 
 # ══════════════════════════════════════════════════════
@@ -1495,6 +1518,7 @@ async def seed_categories(database):
 @app.on_event("shutdown")
 async def shutdown_db_client():
     await cron_job.stop()
+    await grammar_close_client()
     client.close()
 
 

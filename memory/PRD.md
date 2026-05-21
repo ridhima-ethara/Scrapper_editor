@@ -43,6 +43,15 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Grammar / Spelling / Punctuation Service (Feb 2026)
+`/app/backend/grammar.py` wraps the **LanguageTool public HTTP API** (`https://api.languagetool.org/v2/check`) — Java-free, async, with a pooled `httpx.AsyncClient`. Configurable via `LANGUAGETOOL_URL` env var for self-hosted instances.
+
+- Issues are mapped to three buckets: `SPELLING`, `GRAMMAR`, `PUNCTUATION`
+- Errors surface (no silent passes) — log + return `{"error": ...}` to the caller
+- Wired into BOTH the tasker `/api/tasks/{id}/lint` endpoint AND `/api/qr/grammar-check` so the same check runs in tasker + QR flows
+- Diagnostic: `GET /api/admin/grammar-health` probes the service with a known typo and returns `healthy/detected_issues/summary/error`
+- Tests: `/app/backend/tests/test_grammar.py` (6 cases — clean, spelling, punctuation, grammar, empty, replacements). Run with `pytest tests/test_grammar.py --asyncio-mode=auto`.
+
 ## Recent Fixes (Feb 2026)
 - **Video auto-restart bug**: `<video>` src no longer uses `Date.now()` on every render. Memoized via `useMemo` keyed to `task.id` + `trimmed_path`. Removed `autoPlay` so video starts only when tasker clicks play. Typing in Prompt/Topic/Style no longer restarts the clip.
 - **Submit redirect bug**: After submit, `autoNextTask` no longer navigates to `/` on errors or empty queue. It stays on the workspace and either loads the next task or shows a friendly inline message.
