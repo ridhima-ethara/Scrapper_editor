@@ -1,49 +1,56 @@
 # PRD - AI Video Curation, Annotation, QC & Dataset Management Platform
 
-## Original Problem Statement
-Build a full AI Video Curation, Annotation, QC & Dataset Management Platform. 3 user roles (Admin, Tasker, QR). Features: JWT auth with RBAC, video discovery from YouTube via yt-dlp, task assignment, tasker workflow, QR review, admin dashboard, export, audit logs.
-
 ## Architecture
 - **Frontend**: React 19 + TailwindCSS + Radix UI + Phosphor Icons
 - **Backend**: FastAPI + Motor (async MongoDB)
-- **Database**: MongoDB
-- **Video**: yt-dlp (YouTube search & download), FFmpeg (trimming)
-- **Auth**: JWT + RBAC with @ethara.ai domain restriction
-- **Storage**: Google Drive API (service account)
-- **Theme**: Teal + Black professional enterprise UI
+- **Database**: MongoDB  
+- **Video**: yt-dlp + FFmpeg
+- **Auth**: JWT + RBAC (@ethara.ai)
+- **Storage**: Google Drive API (service account → folder 173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf)
+- **Grammar**: language_tool_python
+- **Theme**: Teal + Black, rounded cards, shadows, hover animations
 
-## What's Been Implemented
+## Implemented (Iterations 1-4)
 
-### Iteration 1 - Full MVP (2026-05-21)
-- JWT auth with RBAC, @ethara.ai domain restriction, brute force protection
-- All 3 dashboards (Admin, Tasker, QR) with role-based sidebar nav
-- Video discovery, task assignment, tasker workflow, QR review, bypass queue
-- Prompt linter, metadata forms, export system, audit logs
+### Core Platform
+- JWT auth with RBAC (admin, tasker, qr, pending) + @ethara.ai domain restriction
+- Admin seeding, brute force protection, password reset
+- 38 pre-seeded categories from CSV with dropdown selectors
 
-### Iteration 2 - Category Pre-fill & yt-dlp Fix (2026-05-21)
-- Fixed yt-dlp PATH issue, shortened search queries
-- Seeded 38 categories from CSV, dropdown selectors
+### Admin Dashboard
+- Clickable metric cards with detail popups (users, videos, tasks)
+- Cron job status panel (Start/Stop, discovered count, cycles, errors)
+- User Management with search, role assignment, status toggle, password reset modal
+- Submissions with Approved/Rejected/Blacklisted tabs + integrated Export (CSV/Excel)
+- Tasker Performance Analytics, Audit Logs
 
-### Iteration 3 - Cron Job, Drive, Password Reset, Trim UI (2026-05-21)
-- **24/7 Background Cron Job**: Auto-discovers videos for all 38 categories with content filters (no music, no commentary for sports, animated for animated categories). 2-min delay between categories.
-- **Google Drive Integration**: Service account auto-seeded, real upload via googleapiclient
-- **Auto Download + Upload Pipeline**: Video auto-downloads (yt-dlp) on approve, FFmpeg trims on save, auto-uploads trimmed clip to Drive
-- **Admin Password Reset**: Admin can reset any user's password from User Management
-- **Redesigned Trim UI**: Range slider bar + precise input boxes (no arrow buttons) + trimmed video preview + duration indicator + Drive link display
-- **Admin Dashboard**: Live cron job status panel with Start/Stop controls, auto-refresh every 15s
+### Cron Job (24/7)
+- Auto-discovers videos for all 38 categories continuously
+- Content-type filters: no music, no commentary for sports, animated for animated
+- 2-minute delay between categories, auto-starts on backend startup
 
-## Prioritized Backlog
-### P0 (Next)
-- [ ] Auto-save every 30 seconds for tasker workspace
-- [ ] Task lock timeout (30 min release mechanism)
+### Tasker Workspace
+- Step-by-step flow: Review → Trim → Metadata → Prompt QC → Submit
+- Trim UI: Range slider + number inputs (no arrows) + trimmed preview
+- Auto-download (yt-dlp) on approve, FFmpeg trim + Drive upload on save
+- Metadata auto-fill: video_file, duration_seconds, resolution, fps
+- 200 word prompt limit with live counter
+- Retrim option (go back to TRIM step)
+- Reject/Skip task mid-flow (moves to blacklisted with reason)
+- Auto-populate next task after submission
 
-### P1 (High)
+### QR Review Dashboard
+- Grammar/punctuation check via language_tool_python
+- Approve / Reject Prompt (→ SBQ rework) / Reject Video (→ blacklisted)
+- Bypass request queue for admin + QR
+
+### Google Drive
+- Service account auto-seeded, uploads to shared folder
+- Trimmed clips auto-uploaded with public shareable link
+
+## Backlog
+- [ ] Auto-save every 30s
+- [ ] Task lock timeout (30-min release)
 - [ ] Responsive mobile layout
-- [ ] Video player controls (play/pause/seek)
-- [ ] Bulk video discovery (all categories at once)
-
-### P2 (Medium)
+- [ ] Custom video player controls
 - [ ] Notification system
-- [ ] Advanced prompt linter (API-powered)
-- [ ] Pagination for all list views
-- [ ] Performance score calculation
