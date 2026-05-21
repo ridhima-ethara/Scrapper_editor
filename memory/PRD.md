@@ -1,56 +1,42 @@
-# PRD - AI Video Curation, Annotation, QC & Dataset Management Platform
+# PRD - AI Video Curation Platform
 
 ## Architecture
-- **Frontend**: React 19 + TailwindCSS + Radix UI + Phosphor Icons
-- **Backend**: FastAPI + Motor (async MongoDB)
-- **Database**: MongoDB  
-- **Video**: yt-dlp + FFmpeg
-- **Auth**: JWT + RBAC (@ethara.ai)
-- **Storage**: Google Drive API (service account → folder 173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf)
-- **Grammar**: language_tool_python
-- **Theme**: Teal + Black, rounded cards, shadows, hover animations
+React 19 + FastAPI + MongoDB + yt-dlp + FFmpeg + Google Drive (SA) + language_tool_python
 
-## Implemented (Iterations 1-4)
+## Implemented (Iterations 1-5)
 
-### Core Platform
-- JWT auth with RBAC (admin, tasker, qr, pending) + @ethara.ai domain restriction
-- Admin seeding, brute force protection, password reset
-- 38 pre-seeded categories from CSV with dropdown selectors
+### Auth & Users
+- JWT+RBAC, @ethara.ai domain, admin seeding, brute force, password reset
 
-### Admin Dashboard
-- Clickable metric cards with detail popups (users, videos, tasks)
-- Cron job status panel (Start/Stop, discovered count, cycles, errors)
-- User Management with search, role assignment, status toggle, password reset modal
-- Submissions with Approved/Rejected/Blacklisted tabs + integrated Export (CSV/Excel)
-- Tasker Performance Analytics, Audit Logs
+### Admin Dashboard  
+- Clickable metric cards with detail modals, cron panel (Start/Stop), user/dataset/productivity metrics
+- User Management: search, role assign, status toggle, password reset
+- Submissions: Approved/Rejected/Blacklisted tabs + integrated Export (CSV/Excel)
+- Analytics, Audit Logs, Video Discovery
 
 ### Cron Job (24/7)
-- Auto-discovers videos for all 38 categories continuously
-- Content-type filters: no music, no commentary for sports, animated for animated
-- 2-minute delay between categories, auto-starts on backend startup
+- 38 categories auto-discovery, content-type filters, 2min delay
 
-### Tasker Workspace
-- Step-by-step flow: Review → Trim → Metadata → Prompt QC → Submit
-- Trim UI: Range slider + number inputs (no arrows) + trimmed preview
-- Auto-download (yt-dlp) on approve, FFmpeg trim + Drive upload on save
-- Metadata auto-fill: video_file, duration_seconds, resolution, fps
-- 200 word prompt limit with live counter
-- Retrim option (go back to TRIM step)
-- Reject/Skip task mid-flow (moves to blacklisted with reason)
-- Auto-populate next task after submission
+### Tasker Dashboard & Workspace
+- Clickable stat cards with detail modals (tasks info, Continue button)
+- Dual-handle trim slider + precise number inputs + preview
+- 5-180 word prompt limit with live counter
+- Drive link required for submission
+- Relevance validation (category match, duplicate check, duration, drive link)
+- Auto-fill metadata: video_file, duration_seconds, resolution, fps
+- Retrim option, Reject/Skip mid-flow, Auto-next task
+- Background: yt-dlp download → FFmpeg trim → Drive upload to folder 173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf
 
-### QR Review Dashboard
-- Grammar/punctuation check via language_tool_python
-- Approve / Reject Prompt (→ SBQ rework) / Reject Video (→ blacklisted)
-- Bypass request queue for admin + QR
+### QR Dashboard
+- Grammar check (language_tool_python), Approve/Reject prompt/video
+- Approved: saves full record to approved_videos collection with all metadata
+- Bypass request queue for Admin + QR
 
 ### Google Drive
-- Service account auto-seeded, uploads to shared folder
-- Trimmed clips auto-uploaded with public shareable link
+- Service account auto-seeded, uploads to shared folder, public links
 
 ## Backlog
-- [ ] Auto-save every 30s
-- [ ] Task lock timeout (30-min release)
-- [ ] Responsive mobile layout
+- [ ] Auto-save (30s) for workspace
+- [ ] Task lock timeout (30-min release)  
+- [ ] Mobile responsive
 - [ ] Custom video player controls
-- [ ] Notification system
