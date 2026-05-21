@@ -326,21 +326,46 @@ export default function TaskerWorkspace() {
         {/* LEFT: Video */}
         <div className="bg-black flex flex-col border-r border-[#151919]">
           <div className="flex-1 flex items-center justify-center relative">
-            {/* Show cached trimmed video after download completes, otherwise YouTube */}
-            {task.download_status === "completed" && task.trimmed_path ? (
-              <video data-testid="video-player" controls className="w-full h-full object-contain bg-black"
-                key={`local-${task.id}-${task.trimmed_path}`}
-                src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?t=${Date.now()}`} />
-            ) : task.download_status === "downloading" ? (
-              <div className="flex flex-col items-center gap-3">
-                <Spinner size={32} className="animate-spin text-teal-400" />
-                <p className="text-sm text-slate-400">Downloading trimmed clip...</p>
-              </div>
-            ) : task.youtube_url ? (
-              <iframe data-testid="video-player"
-                src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(step === "TRIM" ? trimStart : 0)}`}
-                className="w-full h-full" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen title="Video" />
-            ) : <p className="text-slate-600">No video</p>}
+            {/* After trim: ONLY show cached trimmed video (never YouTube) */}
+            {(step === "METADATA" || step === "PROMPT_QC" || step === "QR_REVIEW" || step === "COMPLETE") ? (
+              task.download_status === "completed" && task.trimmed_path ? (
+                <video data-testid="video-player" controls autoPlay className="w-full h-full object-contain bg-black"
+                  key={`local-${task.id}-${task.trimmed_path}`}
+                  src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?t=${Date.now()}`} />
+              ) : task.download_status === "downloading" ? (
+                <div className="flex flex-col items-center gap-3 p-8">
+                  <Spinner size={36} className="animate-spin text-teal-400" />
+                  <p className="text-sm text-slate-300">Downloading trimmed clip...</p>
+                  <p className="text-xs text-slate-500">This may take 1-2 minutes</p>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-4 p-8 max-w-sm text-center">
+                  <Warning size={36} className="text-red-400" />
+                  <p className="text-sm text-white font-medium">Trimmed clip not available</p>
+                  <p className="text-xs text-slate-400">Download failed or hasn't started. Go back to Trim step to re-download.</p>
+                  <button onClick={retrim} disabled={loading}
+                    className="bg-teal-600 text-white rounded-lg text-xs font-semibold px-4 py-2 hover:bg-teal-500 transition-all flex items-center gap-1.5">
+                    <ArrowCounterClockwise size={12} /> Retrim & Redownload
+                  </button>
+                </div>
+              )
+            ) : (
+              /* REVIEW/TRIM: Show YouTube embed */
+              task.download_status === "completed" && task.trimmed_path ? (
+                <video data-testid="video-player" controls className="w-full h-full object-contain bg-black"
+                  key={`local-${task.id}`}
+                  src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?t=${Date.now()}`} />
+              ) : task.download_status === "downloading" ? (
+                <div className="flex flex-col items-center gap-3">
+                  <Spinner size={32} className="animate-spin text-teal-400" />
+                  <p className="text-sm text-slate-400">Downloading trimmed clip...</p>
+                </div>
+              ) : task.youtube_url ? (
+                <iframe data-testid="video-player"
+                  src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(step === "TRIM" ? trimStart : 0)}`}
+                  className="w-full h-full" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen title="Video" />
+              ) : <p className="text-slate-600">No video</p>
+            )}
           </div>
 
           {/* Info bar */}
