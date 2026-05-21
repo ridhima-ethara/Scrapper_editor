@@ -23,7 +23,7 @@ Build a full AI Video Curation, Annotation, QC & Dataset Management Platform bas
 - Admin seeding on startup
 - Video discovery engine (YouTube via yt-dlp)
 - Task assignment with locking mechanism
-- Multi-step tasker workflow (Review → Trim → Metadata → Prompt QC → Submit)
+- Multi-step tasker workflow (Review -> Trim -> Metadata -> Prompt QC -> Submit)
 - Prompt linter with grammar/spelling/quality checks
 - Linter bypass workflow
 - QR review dashboard (approve/reject prompt/reject video)
@@ -36,46 +36,21 @@ Build a full AI Video Curation, Annotation, QC & Dataset Management Platform bas
 - Google Drive integration (service account based)
 
 ## What's Been Implemented (2026-05-21)
-### Backend (FastAPI)
-- [x] JWT auth with RBAC (admin, tasker, qr, pending)
-- [x] Registration with @ethara.ai domain restriction
-- [x] Login with brute force protection
-- [x] Admin seeding on startup
-- [x] Video discovery engine (yt-dlp search)
-- [x] Task assignment engine
-- [x] Tasker workflow (review, trim, metadata, prompt QC, submit)
-- [x] Prompt linter (grammar, spelling, quality, gibberish detection)
-- [x] Bypass request workflow
-- [x] QR review endpoints (approve, reject prompt, reject video)
-- [x] Admin dashboard metrics
-- [x] User management (role, status)
-- [x] Submissions view
-- [x] Tasker performance analytics
-- [x] Export system (CSV/XLSX via pandas)
-- [x] Audit trail logging
-- [x] Google Drive setup endpoint (service account)
-- [x] MongoDB indexes
 
-### Frontend (React)
-- [x] Login/Register page with background image
-- [x] Auth context with cookie-based sessions
-- [x] Protected routes with role-based access
-- [x] Admin Dashboard (metrics cards)
-- [x] User Management (table with role dropdowns, status toggles)
-- [x] Video Discovery page
-- [x] Submissions page (3 tabs: approved/rejected/blacklisted)
-- [x] Tasker Performance Analytics
-- [x] Audit Logs page
-- [x] Export page (CSV/XLSX)
-- [x] Tasker Dashboard (task stats, active tasks)
-- [x] Tasker Workspace (split-pane: video player + workflow panel)
-- [x] QR Dashboard (stats overview)
-- [x] QR Review Queue (expandable task cards)
-- [x] Bypass Queue page
-- [x] My Tasks page (filters)
-- [x] Pending Page (awaiting role assignment)
-- [x] Sidebar navigation (role-based links)
-- [x] Topbar with user info
+### Iteration 1 - Full MVP
+- JWT auth with RBAC, @ethara.ai domain restriction, brute force protection
+- All 3 dashboards (Admin, Tasker, QR) with role-based sidebar nav
+- Video discovery engine via yt-dlp (YouTube search)
+- Task assignment engine, tasker workflow, QR review, bypass queue
+- Prompt linter, metadata forms, export system, audit logs
+
+### Iteration 2 - Bug Fixes (2026-05-21)
+- Fixed: yt-dlp PATH issue (used full path /root/.venv/bin/yt-dlp)
+- Fixed: Search queries were too long/verbose - shortened to key terms
+- Fixed: Thumbnail parsing (thumbnails array instead of thumbnail field)
+- Added: 38 pre-seeded categories from CSV (4 main categories: AV_SYNC, DIALOGUE, ACTION, EMOTING)
+- Changed: Discovery & Workspace forms use dropdown selectors instead of free text
+- Auto-fill: Description populates when subcategory is selected
 
 ## Prioritized Backlog
 ### P0 (Critical - Next)
@@ -95,12 +70,6 @@ Build a full AI Video Curation, Annotation, QC & Dataset Management Platform bas
 - [ ] Search and filter for all tables
 - [ ] Pagination for all list views
 - [ ] Performance score calculation
-
-### P3 (Nice to Have)
-- [ ] Keyboard shortcuts in workspace
-- [ ] Bulk operations in admin
-- [ ] Dark/light theme toggle
-- [ ] CSV import for batch video URLs
 
 ## Next Tasks
 1. Google Drive integration - admin uploads service_account.json
