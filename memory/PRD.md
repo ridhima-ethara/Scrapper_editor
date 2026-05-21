@@ -1,42 +1,31 @@
 # PRD - AI Video Curation Platform
 
 ## Architecture
-React 19 + FastAPI + MongoDB + yt-dlp + FFmpeg + Google Drive (SA) + language_tool_python
+React + FastAPI + MongoDB + yt-dlp + FFmpeg + Google Drive (SA) + language_tool_python
 
-## Implemented (Iterations 1-5)
+## Key Flow (Updated)
+1. **Approve** → Move to TRIM step (no download)
+2. **Trim** → yt-dlp --download-sections downloads ONLY the trimmed clip to cache → shows local video player (not YouTube embed)
+3. **Metadata/Prompt** → Fill metadata + prompt (5-180 words) → Run linter
+4. **Submit** → Upload cached clip to Drive → Save Drive link + full metadata to MongoDB → Auto-next task
 
-### Auth & Users
-- JWT+RBAC, @ethara.ai domain, admin seeding, brute force, password reset
+## Drive Status
+- Service account: service-account@example-project.iam.gserviceaccount.com
+- Shared folder: 173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf
+- **KNOWN ISSUE**: Service accounts have 0 storage quota - cannot upload to personal "My Drive" folders. Fix: Create a **Shared Drive** (Team Drive) instead of using a personal folder, OR set up domain-wide delegation.
 
-### Admin Dashboard  
-- Clickable metric cards with detail modals, cron panel (Start/Stop), user/dataset/productivity metrics
-- User Management: search, role assign, status toggle, password reset
-- Submissions: Approved/Rejected/Blacklisted tabs + integrated Export (CSV/Excel)
-- Analytics, Audit Logs, Video Discovery
-
-### Cron Job (24/7)
-- 38 categories auto-discovery, content-type filters, 2min delay
-
-### Tasker Dashboard & Workspace
-- Clickable stat cards with detail modals (tasks info, Continue button)
-- Dual-handle trim slider + precise number inputs + preview
-- 5-180 word prompt limit with live counter
-- Drive link required for submission
-- Relevance validation (category match, duplicate check, duration, drive link)
-- Auto-fill metadata: video_file, duration_seconds, resolution, fps
-- Retrim option, Reject/Skip mid-flow, Auto-next task
-- Background: yt-dlp download → FFmpeg trim → Drive upload to folder 173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf
-
-### QR Dashboard
-- Grammar check (language_tool_python), Approve/Reject prompt/video
-- Approved: saves full record to approved_videos collection with all metadata
-- Bypass request queue for Admin + QR
-
-### Google Drive
-- Service account auto-seeded, uploads to shared folder, public links
+## Implemented Features
+- JWT auth + RBAC (@ethara.ai), admin seeding, password reset
+- 38 pre-seeded categories, 24/7 cron job, clickable dashboards
+- Dual-handle timeline slider with zoom for long videos
+- Bidirectional sync: slider ↔ number inputs
+- yt-dlp --download-sections for partial downloads
+- Local video cache + serve via /api/tasks/{id}/video
+- 5-180 word prompt limit, relevance validation, grammar check
+- QR review, bypass queue, audit logs, export
 
 ## Backlog
-- [ ] Auto-save (30s) for workspace
-- [ ] Task lock timeout (30-min release)  
+- [ ] Fix Drive: Switch to Shared Drive or domain-wide delegation
+- [ ] Auto-save (30s)
+- [ ] Task lock timeout (30-min)
 - [ ] Mobile responsive
-- [ ] Custom video player controls

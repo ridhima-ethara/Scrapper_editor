@@ -243,11 +243,11 @@ export default function TaskerWorkspace() {
 
   const submitTask = async () => {
     if (overLimit || underLimit) { setError(`Prompt must be between ${MIN_WORDS} and ${MAX_WORDS} words (currently ${wordCount})`); return; }
-    if (!task.drive_link) { setError("Video must be trimmed and uploaded to Drive before submission"); return; }
+    if (task.download_status !== "completed") { setError("Trimmed video not ready. Please trim the video first."); return; }
 
-    // Run relevance validation
     setLoading(true); setError("");
     try {
+      // Relevance check
       const { data: rel } = await api.post(`/tasks/${task.id}/validate-relevance`);
       if (!rel.passed) {
         const msgs = rel.issues.map(i => i.message).join(" ");
@@ -255,9 +255,11 @@ export default function TaskerWorkspace() {
         setLoading(false);
         return;
       }
-      await api.post(`/tasks/${task.id}/submit`);
-      setSuccess("Submitted! Loading next task...");
-      setTimeout(() => autoNextTask(), 1500);
+      // Submit — uploads to Drive + saves metadata
+      setSuccess("Submitting & uploading to Drive...");
+      const { data } = await api.post(`/tasks/${task.id}/submit`);
+      setSuccess(data.message || "Submitted!");
+      setTimeout(() => autoNextTask(), 2000);
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
     finally { setLoading(false); }
   };
@@ -323,7 +325,7 @@ export default function TaskerWorkspace() {
   if (!task) return <DashboardLayout title="Workspace"><div className="flex items-center justify-center h-64 text-slate-400"><Spinner size={20} className="animate-spin mr-2" /> Loading task...</div></DashboardLayout>;
 
   const step = task.step || "REVIEW";
-  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.drive_link;
+  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.download_status === "completed";
   const trimmedDuration = trimEnd - trimStart;
 
   return (
@@ -332,7 +334,11 @@ export default function TaskerWorkspace() {
         {/* LEFT: Video */}
         <div className="bg-black flex flex-col border-r border-[#151919]">
           <div className="flex-1 flex items-center justify-center relative">
-            {task.youtube_url ? (
+            {/* Show cached trimmed video if downloaded, otherwise YouTube embed */}
+            {task.download_status === "completed" && task.trimmed_path ? (
+              <video data-testid="video-player" controls className="w-full h-full object-contain bg-black"
+                src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video`} />
+            ) : task.youtube_url ? (
               <iframe data-testid="video-player"
                 src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(step === "TRIM" ? trimStart : 0)}`}
                 className="w-full h-full" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen title="Video" />
@@ -345,7 +351,8 @@ export default function TaskerWorkspace() {
             <span className="text-slate-500">FPS: <span className="text-white font-mono">{task.fps}</span></span>
             <span className="text-slate-500">Duration: <span className="text-white font-mono">{task.duration}s</span></span>
             <span className="text-slate-500">Channel: <span className="text-white">{task.channel_name}</span></span>
-            {task.drive_link && <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-teal-400 hover:underline ml-auto">Drive Link</a>}
+            {task.download_status === "completed" && <span className="text-emerald-400 ml-auto font-semibold">Trimmed clip cached</span>}
+            {task.drive_link && <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-teal-400 hover:underline">Drive</a>}
           </div>
 
           {/* TRIM controls */}
@@ -390,34 +397,25 @@ export default function TaskerWorkspace() {
               <button data-testid="save-trim-button" onClick={saveTrim} disabled={loading || trimmedDuration < 8 || trimmedDuration > 15}
                 className="w-full bg-teal-600 text-white hover:bg-teal-500 rounded-xl font-bold text-sm px-4 py-3 disabled:opacity-40 flex items-center justify-center gap-2 transition-all shadow-lg shadow-teal-500/10">
                 {loading ? <Spinner size={14} className="animate-spin" /> : <Scissors size={14} />}
-                Save Trim, Download Clip & Upload to Drive
+                Save Trim & Download Clip
               </button>
 
               {/* Status indicators */}
               {task.download_status === "downloading" && (
                 <div className="flex items-center gap-2 bg-amber-500/5 border border-amber-500/15 rounded-xl px-4 py-3">
                   <Spinner size={14} className="animate-spin text-amber-400" />
-                  <span className="text-xs text-amber-300">Downloading trimmed clip & uploading to Drive... (1-2 min)</span>
+                  <span className="text-xs text-amber-300">Downloading trimmed clip... (1-2 min)</span>
                 </div>
               )}
               {task.download_status === "failed" && (
                 <div className="bg-red-500/5 border border-red-500/15 rounded-xl px-4 py-3">
-                  <p className="text-xs text-red-300">Download failed. Try adjusting trim points or retry.</p>
+                  <p className="text-xs text-red-300">Download failed. Try adjusting trim points and save again.</p>
                 </div>
               )}
-              {task.download_status === "completed" && !task.drive_link && (
-                <div className="flex items-center gap-2 bg-teal-500/5 border border-teal-500/15 rounded-xl px-4 py-3">
-                  <Spinner size={14} className="animate-spin text-teal-400" />
-                  <span className="text-xs text-teal-300">Uploading trimmed clip to Google Drive...</span>
-                </div>
-              )}
-              {task.drive_link && (
-                <div className="bg-emerald-500/5 border border-emerald-500/15 rounded-xl px-4 py-3 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle size={14} className="text-emerald-400" weight="fill" />
-                    <span className="text-xs text-emerald-300">Uploaded to Drive</span>
-                  </div>
-                  <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-xs text-teal-400 hover:underline">View on Drive</a>
+              {task.download_status === "completed" && (
+                <div className="bg-emerald-500/5 border border-emerald-500/15 rounded-xl px-4 py-3 flex items-center gap-2">
+                  <CheckCircle size={14} className="text-emerald-400" weight="fill" />
+                  <span className="text-xs text-emerald-300">Trimmed clip ready. Will upload to Drive on submit.</span>
                 </div>
               )}
             </div>

@@ -575,7 +575,7 @@ async def get_download_status(task_id: str, user=Depends(current_user_dep)):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0, "download_status": 1, "local_path": 1})
     return {"download_status": task.get("download_status", "pending") if task else "pending", "has_local": bool(task.get("local_path")) if task else False}
 
-# Step 2: Video Trimming — downloads only the trimmed section via yt-dlp --download-sections
+# Step 2: Video Trimming — downloads only the trimmed section to cache (NO Drive upload)
 @api_router.post("/tasks/{task_id}/trim")
 async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
     task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
@@ -598,36 +598,44 @@ async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
     }})
     await log_audit(user["_id"], user["email"], "VIDEO_TRIMMED", f"Task {task_id}: {body.trim_start}s - {body.trim_end}s")
 
-    # Background: download trimmed section + upload to Drive
-    asyncio.create_task(_background_section_download_and_upload(
+    # Background: download trimmed section to cache ONLY (no Drive upload yet)
+    asyncio.create_task(_background_section_download(
         task_id, task["video_id"], task["youtube_url"],
-        body.trim_start, body.trim_end, task.get("category", ""),
-        user["_id"]
+        body.trim_start, body.trim_end
     ))
 
-    return {"message": "Trim saved. Downloading clip & uploading to Drive...", "trimmed_duration": trimmed_duration}
+    return {"message": "Trim saved. Downloading trimmed clip...", "trimmed_duration": trimmed_duration}
 
 @api_router.get("/tasks/{task_id}/drive-status")
 async def get_drive_upload_status(task_id: str, user=Depends(current_user_dep)):
-    """Poll for Drive upload completion after trim."""
     task = await db.tasks.find_one({"id": task_id})
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     return {
         "drive_link": task.get("drive_link"),
-        "drive_file_id": task.get("drive_file_id"),
-        "trimmed_path": bool(task.get("trimmed_path")),
-        "ready": bool(task.get("drive_link"))
+        "download_status": task.get("download_status"),
+        "has_cached_video": bool(task.get("trimmed_path")),
+        "ready": task.get("download_status") == "completed"
     }
 
-async def _background_section_download_and_upload(task_id, video_id, youtube_url, trim_start, trim_end, category, user_id):
-    """Download only the trimmed section via yt-dlp --download-sections, then upload to Drive.
-    Uses unique paths per task_id for concurrent user safety."""
-    import os as _os
+# Serve cached trimmed video for preview
+@api_router.get("/tasks/{task_id}/video")
+async def serve_trimmed_video(task_id: str, user=Depends(current_user_dep)):
+    task = await db.tasks.find_one({"id": task_id})
+    if not task or not task.get("trimmed_path"):
+        raise HTTPException(status_code=404, detail="Trimmed video not available yet")
+    file_path = task["trimmed_path"]
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Video file not found on disk")
+    from fastapi.responses import FileResponse
+    return FileResponse(file_path, media_type="video/mp4", filename=f"trim_{task.get('video_id','clip')}.mp4")
+
+async def _background_section_download(task_id, video_id, youtube_url, trim_start, trim_end):
+    """Download only the trimmed section via yt-dlp --download-sections to cache.
+    Does NOT upload to Drive — that happens on task submit."""
     trimmed_dir = "/app/backend/trimmed"
-    _os.makedirs(trimmed_dir, exist_ok=True)
-    # Unique file per task to avoid conflicts between concurrent users
-    output_path = os.path.join(trimmed_dir, f"{task_id}_{video_id}.mp4")
+    os.makedirs(trimmed_dir, exist_ok=True)
+    output_path = os.path.join(trimmed_dir, f"{task_id}_{video_id}.%(ext)s")
 
     env = os.environ.copy()
     env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
@@ -652,43 +660,31 @@ async def _background_section_download_and_upload(task_id, video_id, youtube_url
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
 
-        # yt-dlp may add extension suffix, check multiple
+        # Find the downloaded file
+        import glob
         found_path = None
-        for candidate in [output_path, output_path.replace('.mp4', '.mkv'), output_path.replace('.mp4', '.webm')]:
-            if os.path.exists(candidate) and os.path.getsize(candidate) > 1000:
-                found_path = candidate
+        patterns = [
+            os.path.join(trimmed_dir, f"{task_id}_{video_id}.mp4"),
+            os.path.join(trimmed_dir, f"{task_id}_{video_id}.mkv"),
+            os.path.join(trimmed_dir, f"{task_id}_{video_id}.webm"),
+        ]
+        for p in patterns:
+            if os.path.exists(p) and os.path.getsize(p) > 1000:
+                found_path = p
                 break
-
         if not found_path:
-            # Also check with section suffix pattern yt-dlp may add
-            import glob
-            matches = glob.glob(os.path.join(trimmed_dir, f"{task_id}_{video_id}*"))
-            for m in matches:
+            for m in glob.glob(os.path.join(trimmed_dir, f"{task_id}_{video_id}*")):
                 if os.path.getsize(m) > 1000:
                     found_path = m
                     break
 
         if found_path:
-            logger.info(f"[Task {task_id}] Section downloaded: {found_path} ({os.path.getsize(found_path)} bytes)")
+            size_mb = os.path.getsize(found_path) / (1024 * 1024)
+            logger.info(f"[Task {task_id}] Section downloaded to cache: {found_path} ({size_mb:.1f} MB)")
             await db.tasks.update_one({"id": task_id}, {"$set": {
                 "download_status": "completed",
                 "trimmed_path": found_path,
-                "local_path": found_path,
             }})
-
-            # Upload to Drive
-            filename = f"{video_id}_trim_{int(trim_start)}s_{int(trim_end)}s.mp4"
-            file_id, drive_link = await upload_to_drive(db, found_path, filename)
-            if drive_link:
-                await db.tasks.update_one({"id": task_id}, {"$set": {
-                    "drive_file_id": file_id,
-                    "drive_link": drive_link,
-                    "updated_at": datetime.now(timezone.utc).isoformat()
-                }})
-                logger.info(f"[Task {task_id}] Uploaded to Drive: {drive_link}")
-            else:
-                logger.error(f"[Task {task_id}] Drive upload failed")
-                await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "drive_failed"}})
         else:
             stderr_text = stderr.decode()[:500] if stderr else "unknown"
             logger.error(f"[Task {task_id}] Section download failed: {stderr_text}")
@@ -812,7 +808,7 @@ async def request_bypass(task_id: str, body: BypassRequest, user=Depends(tasker_
     bypass_doc.pop("_id", None)
     return bypass_doc
 
-# Step 6: Submit Task
+# Step 6: Submit Task — uploads to Drive + saves metadata to MongoDB
 @api_router.post("/tasks/{task_id}/submit")
 async def submit_task(task_id: str, user=Depends(tasker_dep)):
     task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
@@ -827,28 +823,51 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
     if not task.get("prompt") or not task.get("topic"):
         raise HTTPException(status_code=400, detail="Cannot submit: prompt and topic are required")
 
-    # 5-180 word limit
     word_count = len(task.get("prompt", "").split())
     if word_count < 5:
         raise HTTPException(status_code=400, detail=f"Prompt too short ({word_count} words). Minimum 5 words required.")
     if word_count > 180:
         raise HTTPException(status_code=400, detail=f"Prompt exceeds 180 word limit ({word_count} words)")
 
-    # Require Drive link
-    if not task.get("drive_link"):
-        raise HTTPException(status_code=400, detail="Cannot submit: video must be trimmed and uploaded to Drive first")
+    # Require cached trimmed video
+    trimmed_path = task.get("trimmed_path")
+    if not trimmed_path or not os.path.exists(trimmed_path):
+        raise HTTPException(status_code=400, detail="Cannot submit: trimmed video not found. Please trim the video first.")
 
-    await db.tasks.update_one({"id": task_id}, {"$set": {
+    # Upload to Drive on submit
+    video_id = task.get("video_id", "")
+    trim_s = int(task.get("trim_start", 0))
+    trim_e = int(task.get("trim_end", 0))
+    filename = f"{video_id}_trim_{trim_s}s_{trim_e}s.mp4"
+
+    drive_link = None
+    drive_file_id = None
+    try:
+        drive_file_id, drive_link = await upload_to_drive(db, trimmed_path, filename)
+    except Exception as e:
+        logger.error(f"Drive upload failed on submit for task {task_id}: {e}")
+
+    # Save task with Drive link (or without if Drive failed)
+    update_fields = {
         "status": "SUBMITTED",
         "step": "QR_REVIEW",
         "word_count": word_count,
-        "video_file": task.get("video_id", ""),
+        "video_file": video_id,
         "duration_seconds": task.get("trimmed_duration", 0),
         "submitted_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
-    }})
-    await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted for QR review")
-    return {"message": "Task submitted for QR review"}
+    }
+    if drive_link:
+        update_fields["drive_link"] = drive_link
+        update_fields["drive_file_id"] = drive_file_id
+
+    await db.tasks.update_one({"id": task_id}, {"$set": update_fields})
+    await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted. Drive: {drive_link or 'upload failed'}")
+
+    msg = "Task submitted for QR review"
+    if not drive_link:
+        msg += " (Drive upload failed — video saved locally, admin can manually upload)"
+    return {"message": msg, "drive_link": drive_link}
 
 # Retrim: Go back to TRIM step
 @api_router.post("/tasks/{task_id}/retrim")
@@ -977,9 +996,9 @@ async def validate_relevance(task_id: str, user=Depends(tasker_dep)):
     if dur and (dur < 8 or dur > 15):
         issues.append({"type": "DURATION", "message": f"Trimmed duration {dur:.1f}s is outside 8-15s range."})
 
-    # Drive link check
-    if not task.get("drive_link"):
-        issues.append({"type": "DRIVE", "message": "No Drive link. Video must be trimmed and uploaded."})
+    # Cached video check
+    if not task.get("trimmed_path") or not os.path.exists(task.get("trimmed_path", "")):
+        issues.append({"type": "VIDEO", "message": "Trimmed video not cached. Please trim and download first."})
 
     return {"issues": issues, "passed": len(issues) == 0}
 
