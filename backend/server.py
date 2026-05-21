@@ -110,6 +110,7 @@ async def register(body: UserRegister, response: Response):
         "password_hash": hashed,
         "name": body.name.strip(),
         "role": "pending",
+        "roles": ["pending"],
         "status": "active",
         "tasks_completed": 0,
         "tasks_rejected": 0,
@@ -195,14 +196,79 @@ async def list_users(user=Depends(admin_dep)):
 
 @api_router.put("/admin/users/{user_id}/role")
 async def update_user_role(user_id: str, body: RoleUpdate, user=Depends(admin_dep)):
-    if body.role not in ["admin", "tasker", "qr", "pending"]:
-        raise HTTPException(status_code=400, detail="Invalid role")
-    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"role": body.role}})
-    if result.modified_count == 0:
+    """Assign one OR multiple roles to a user.
+
+    Accepts either:
+      - ``{"role": "tasker"}``         — legacy single-role assignment
+      - ``{"roles": ["tasker", "qr"]}``— new multi-role assignment
+
+    Stores ``roles`` (list of allowed roles) and ``role`` (the user's
+    currently-active role for dashboard view).
+    """
+    valid = {"admin", "tasker", "qr", "pending"}
+
+    if body.roles is not None:
+        # New multi-role path. Dedupe + preserve order.
+        seen = []
+        for r in body.roles:
+            if r not in valid:
+                raise HTTPException(status_code=400, detail=f"Invalid role: {r}")
+            if r not in seen:
+                seen.append(r)
+        if not seen:
+            raise HTTPException(status_code=400, detail="At least one role is required")
+        new_roles = seen
+        # If the previously active role is still in the new set, keep it; otherwise
+        # default to the first listed role.
+        target_user = await db.users.find_one({"_id": ObjectId(user_id)})
+        if not target_user:
+            raise HTTPException(status_code=404, detail="User not found")
+        current_active = target_user.get("role")
+        active = current_active if current_active in new_roles else new_roles[0]
+    elif body.role is not None:
+        if body.role not in valid:
+            raise HTTPException(status_code=400, detail="Invalid role")
+        new_roles = [body.role]
+        active = body.role
+    else:
+        raise HTTPException(status_code=400, detail="Provide 'role' or 'roles'")
+
+    result = await db.users.update_one(
+        {"_id": ObjectId(user_id)},
+        {"$set": {"role": active, "roles": new_roles}},
+    )
+    if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
-    target_user = await db.users.find_one({"_id": ObjectId(user_id)})
-    await log_audit(user["_id"], user["email"], "ROLE_ASSIGNED", f"Assigned role '{body.role}' to {target_user['email']}")
-    return {"message": f"Role updated to {body.role}"}
+    target = await db.users.find_one({"_id": ObjectId(user_id)})
+    await log_audit(
+        user["_id"], user["email"], "ROLE_ASSIGNED",
+        f"Roles {new_roles} (active={active}) assigned to {target['email']}",
+    )
+    return {"message": "Roles updated", "roles": new_roles, "role": active}
+
+
+@api_router.post("/auth/switch-role")
+async def switch_role(request: Request, response: Response, user=Depends(current_user_dep)):
+    """Switch the caller's active dashboard role.
+
+    The user can only switch into a role they've been granted (i.e. one of
+    ``user.roles``). The new role is persisted on the user doc and a fresh
+    access token is issued so subsequent role-gated requests work.
+    """
+    body = await request.json()
+    new_role = body.get("role")
+    allowed = user.get("roles") or [user.get("role")]
+    if new_role not in allowed:
+        raise HTTPException(status_code=403, detail="You don't have that role")
+
+    await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"role": new_role}})
+    access_token = create_access_token(user["_id"], user["email"], new_role)
+    response.set_cookie(
+        key="access_token", value=access_token,
+        httponly=True, secure=False, samesite="lax", max_age=86400, path="/",
+    )
+    await log_audit(user["_id"], user["email"], "ROLE_SWITCHED", f"Switched active role to {new_role}")
+    return {"message": "Role switched", "role": new_role, "roles": allowed}
 
 @api_router.put("/admin/users/{user_id}/status")
 async def update_user_status(user_id: str, body: StatusUpdate, user=Depends(admin_dep)):
@@ -1032,8 +1098,18 @@ async def grammar_health(user=Depends(admin_dep)):
 # ══════════════════════════════════════════════════════
 
 @api_router.get("/qr/tasks")
-async def get_qr_tasks(status: Optional[str] = "SUBMITTED", user=Depends(qr_dep)):
+@api_router.get("/qr/tasks")
+async def get_qr_tasks(status: Optional[str] = "SUBMITTED", q: Optional[str] = None, user=Depends(qr_dep)):
+    """List tasks for the QR review queue.
+
+    Optional ``q`` parameter performs a case-insensitive substring search
+    across the tasker's name and email so QRs can quickly pull up all
+    tasks from a specific member.
+    """
     query = {"status": status}
+    if q:
+        rx = {"$regex": re.escape(q.strip()), "$options": "i"}
+        query["$or"] = [{"tasker_name": rx}, {"tasker_email": rx}]
     tasks = await db.tasks.find(query, {"_id": 0}).sort("submitted_at", -1).to_list(200)
     return tasks
 
@@ -1044,6 +1120,27 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
         raise HTTPException(status_code=404, detail="Task not found")
 
     if body.action == "approve":
+        # QR may edit prompt / topic / style before approving. We persist
+        # the edits onto the task so the approved_videos record below
+        # reflects the corrected values.
+        edits_applied = []
+        edit_set = {}
+        if body.prompt is not None and body.prompt.strip() and body.prompt != task.get("prompt"):
+            edit_set["prompt"] = body.prompt
+            edits_applied.append("prompt")
+        if body.topic is not None and body.topic != task.get("topic"):
+            edit_set["topic"] = body.topic
+            edits_applied.append("topic")
+        if body.style is not None and body.style != task.get("style"):
+            edit_set["style"] = body.style
+            edits_applied.append("style")
+        if edit_set:
+            edit_set["qr_edited"] = True
+            edit_set["qr_edited_at"] = datetime.now(timezone.utc).isoformat()
+            await db.tasks.update_one({"id": task_id}, {"$set": edit_set})
+            # Refresh in-memory task so the approved record uses the new values.
+            task = {**task, **edit_set}
+
         await db.tasks.update_one({"id": task_id}, {"$set": {
             "status": "APPROVED",
             "step": "COMPLETE",
@@ -1085,8 +1182,11 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
         }
         await db.approved_videos.insert_one(approved_record)
         await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_completed": 1}})
-        await log_audit(user["_id"], user["email"], "TASK_APPROVED", f"Task {task_id} approved, saved to approved_videos")
-        return {"message": "Task approved"}
+        audit_msg = f"Task {task_id} approved, saved to approved_videos"
+        if edits_applied:
+            audit_msg += f" (QR edits: {', '.join(edits_applied)})"
+        await log_audit(user["_id"], user["email"], "TASK_APPROVED", audit_msg)
+        return {"message": "Task approved", "edits_applied": edits_applied}
 
     elif body.action == "reject_prompt":
         if not body.remarks:
@@ -1430,9 +1530,27 @@ async def startup():
     await seed_categories(db)
     await seed_service_account(db)
     await restore_cookies(db)
+    await backfill_user_roles(db)
     # Auto-start cron job
     await cron_job.start()
     logger.info("Platform started, admin seeded, categories loaded, cron job started")
+
+
+async def backfill_user_roles(database):
+    """Ensure every user has a ``roles`` array.
+
+    The platform used to track only a single ``role`` field. Multi-role support
+    expects ``roles`` to always exist (with at least one entry). This back-fill
+    runs on every startup and is idempotent.
+    """
+    cursor = database.users.find({"roles": {"$exists": False}}, {"_id": 1, "role": 1})
+    count = 0
+    async for u in cursor:
+        primary = u.get("role") or "pending"
+        await database.users.update_one({"_id": u["_id"]}, {"$set": {"roles": [primary]}})
+        count += 1
+    if count:
+        logger.info("Backfilled roles[] on %s existing users", count)
 
 
 async def seed_categories(database):

@@ -43,6 +43,13 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Multi-Role + QR UX (Feb 2026)
+- Users now carry a `roles: [...]` array (allowed roles) AND a `role` (currently-active role driving the dashboard view). `seed_admin`, `register`, and a startup `backfill_user_roles()` migration keep `roles` in sync.
+- **Admin UI** (`UserManagement.js`): the single-role `<select>` is replaced with a checkbox popover (`RoleMultiSelect`) — admins can grant any combination of `admin/tasker/qr/pending`. Endpoint `PUT /api/admin/users/{id}/role` accepts either `{role: "x"}` (legacy) or `{roles: [...]}` (new).
+- **Role switcher** (`Topbar.js`): visible when the user has more than one role. Calls `POST /api/auth/switch-role`, which reissues the access-token JWT with the new role and persists `role` on the user doc. 403s if the user tries to switch into a role they don't have.
+- **QR Review Queue search**: `GET /api/qr/tasks?q=...` filters by `tasker_name` / `tasker_email` (case-insensitive regex). Frontend has a debounced search bar.
+- **QR edit-then-approve**: `prompt`, `topic`, `style` are inline-editable on the expanded review panel. On Approve, the modified values are sent in the request body, persisted to the task (with `qr_edited=true` + timestamp), and reflected in the saved `approved_videos` record. `POST /api/qr/tasks/{id}/review` returns `edits_applied: [...]` so the UI can show what changed.
+
 ## 48 kHz Audio Guarantee (Feb 2026)
 Three layers of defense to ensure every submitted clip carries 48 kHz audio:
 

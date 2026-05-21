@@ -27,7 +27,11 @@ class UserOut(BaseModel):
     created_at: str = ""
 
 class RoleUpdate(BaseModel):
-    role: str  # admin, tasker, qr, pending
+    # Backwards-compatible: callers may send either a single role string
+    # OR a list of roles. The new multi-role flow uses ``roles``; the
+    # legacy single-role flow uses ``role``.
+    role: Optional[str] = None
+    roles: Optional[List[str]] = None
 
 class StatusUpdate(BaseModel):
     status: str  # active, inactive
@@ -99,6 +103,12 @@ class BypassRequest(BaseModel):
 class QRReviewAction(BaseModel):
     action: str  # approve, reject_prompt, reject_video
     remarks: str = ""
+    # Optional QR edits applied before approval. When the QR fixes a
+    # typo / improves a prompt and clicks Approve, these fields carry
+    # the edited values so the saved record reflects the fix.
+    prompt: Optional[str] = None
+    topic: Optional[str] = None
+    style: Optional[str] = None
 
 
 # ── Export Models ──

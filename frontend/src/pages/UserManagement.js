@@ -1,9 +1,101 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
-import { UserCircle, Key, Eye, EyeSlash, X } from "@phosphor-icons/react";
+import { UserCircle, Key, Eye, EyeSlash, X, Check, CaretDown } from "@phosphor-icons/react";
 
 const ROLES = ["admin", "tasker", "qr", "pending"];
+const ROLE_LABELS = { admin: "Admin", tasker: "Tasker", qr: "QR", pending: "Pending" };
+const ROLE_BADGE = {
+  admin:   "bg-teal-500/10 text-teal-300 border-teal-500/30",
+  tasker:  "bg-amber-500/10 text-amber-300 border-amber-500/30",
+  qr:      "bg-indigo-500/10 text-indigo-300 border-indigo-500/30",
+  pending: "bg-slate-500/10 text-slate-400 border-slate-500/30",
+};
+
+/**
+ * Multi-select role picker (checkbox popover).
+ * Sends the chosen list of roles to PUT /admin/users/:id/role { roles: [...] }.
+ */
+function RoleMultiSelect({ user, onChange }) {
+  const initial = user.roles && user.roles.length ? user.roles : (user.role ? [user.role] : []);
+  const [selected, setSelected] = useState(initial);
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const fn = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    document.addEventListener("mousedown", fn);
+    return () => document.removeEventListener("mousedown", fn);
+  }, [open]);
+
+  // Re-sync local state if parent refetches users
+  useEffect(() => { setSelected(initial); /* eslint-disable-next-line */ }, [user._id, user.roles?.join(","), user.role]);
+
+  const toggle = (r) => {
+    setSelected(prev => prev.includes(r) ? prev.filter(x => x !== r) : [...prev, r]);
+  };
+
+  const save = async () => {
+    if (selected.length === 0) return;
+    setSaving(true);
+    try {
+      await api.put(`/admin/users/${user._id}/role`, { roles: selected });
+      setOpen(false);
+      onChange?.();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        data-testid={`role-multiselect-${user._id}`}
+        onClick={() => setOpen(v => !v)}
+        className="flex items-center gap-1.5 bg-[#080808] border border-[#1A2222] rounded-lg px-2.5 py-1 text-xs hover:border-teal-500/40 transition-all min-w-[8rem]"
+      >
+        <div className="flex flex-wrap gap-1 flex-1">
+          {(user.roles && user.roles.length ? user.roles : [user.role]).filter(Boolean).map(r => (
+            <span key={r} className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase border ${ROLE_BADGE[r] || ""}`}>
+              {ROLE_LABELS[r] || r}
+            </span>
+          ))}
+        </div>
+        <CaretDown size={10} className={`text-slate-400 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && (
+        <div className="absolute right-0 z-50 mt-1.5 w-52 rounded-xl bg-[#0C0C0C] border border-[#1A2222] shadow-2xl shadow-black/50 overflow-hidden animate-in">
+          <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold px-4 pt-3 pb-1.5">Assign Roles</p>
+          {ROLES.map(r => (
+            <label key={r} className="flex items-center justify-between px-4 py-2 text-sm text-slate-300 hover:bg-white/[0.04] cursor-pointer">
+              <span className="capitalize">{ROLE_LABELS[r] || r}</span>
+              <input
+                type="checkbox"
+                data-testid={`role-option-${user._id}-${r}`}
+                checked={selected.includes(r)}
+                onChange={() => toggle(r)}
+                className="accent-teal-500 w-4 h-4"
+              />
+            </label>
+          ))}
+          <div className="p-2 border-t border-[#1A2222] flex gap-2">
+            <button
+              data-testid={`role-save-${user._id}`}
+              onClick={save}
+              disabled={saving || selected.length === 0}
+              className="flex-1 bg-teal-600 text-white text-xs font-semibold px-3 py-1.5 rounded-lg disabled:opacity-40 hover:bg-teal-500 transition-all flex items-center justify-center gap-1"
+            >
+              <Check size={12} /> {saving ? "Saving..." : "Save"}
+            </button>
+            <button onClick={() => { setSelected(initial); setOpen(false); }} className="text-slate-400 text-xs px-3 py-1.5">Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function UserManagement() {
   const [users, setUsers] = useState([]);
@@ -17,7 +109,6 @@ export default function UserManagement() {
   const fetchUsers = () => { api.get("/admin/users").then(r => setUsers(r.data)).catch(() => {}).finally(() => setLoading(false)); };
   useEffect(() => { fetchUsers(); }, []);
 
-  const updateRole = async (userId, role) => { await api.put(`/admin/users/${userId}/role`, { role }); fetchUsers(); };
   const toggleStatus = async (userId, currentStatus) => { await api.put(`/admin/users/${userId}/status`, { status: currentStatus === "active" ? "inactive" : "active" }); fetchUsers(); };
 
   const resetPassword = async () => {
@@ -58,7 +149,7 @@ export default function UserManagement() {
       )}
 
       <div className="space-y-4 max-w-7xl">
-        <input placeholder="Search users..." value={search} onChange={e => setSearch(e.target.value)}
+        <input data-testid="user-search" placeholder="Search users..." value={search} onChange={e => setSearch(e.target.value)}
           className="bg-[#0C0C0C] border border-[#161A1A] rounded-lg text-sm text-white px-4 py-2.5 w-64 focus:outline-none focus:ring-1 focus:ring-teal-500 placeholder-slate-600" />
 
         <div className="bg-[#0C0C0C] border border-[#161A1A] rounded-xl overflow-hidden">
@@ -66,7 +157,7 @@ export default function UserManagement() {
             <table className="w-full" data-testid="users-table">
               <thead>
                 <tr className="border-b border-[#161A1A]">
-                  {["Name", "Email", "Role", "Status", "Tasks", "Rejected", "Actions"].map(h => (
+                  {["Name", "Email", "Roles", "Status", "Tasks", "Rejected", "Actions"].map(h => (
                     <th key={h} className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold p-4 text-left">{h}</th>
                   ))}
                 </tr>
@@ -76,14 +167,9 @@ export default function UserManagement() {
                  filtered.length === 0 ? <tr><td colSpan={7} className="p-8 text-center text-slate-600">No users found</td></tr> :
                   filtered.map((u) => (
                     <tr key={u._id} className="border-b border-[#161A1A]/50 hover:bg-white/[0.02] transition-colors text-sm text-white" data-testid={`user-row-${u._id}`}>
-                      <td className="p-4 flex items-center gap-2.5"><UserCircle size={18} className="text-slate-500" />{u.name}</td>
+                      <td className="p-4"><div className="flex items-center gap-2.5"><UserCircle size={18} className="text-slate-500" />{u.name}</div></td>
                       <td className="p-4 text-slate-400 text-xs">{u.email}</td>
-                      <td className="p-4">
-                        <select data-testid={`role-select-${u._id}`} value={u.role} onChange={(e) => updateRole(u._id, e.target.value)}
-                          className="bg-[#080808] border border-[#1A2222] rounded-lg text-[10px] font-semibold text-white px-2 py-1 uppercase tracking-wider focus:outline-none focus:ring-1 focus:ring-teal-500">
-                          {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
-                        </select>
-                      </td>
+                      <td className="p-4"><RoleMultiSelect user={u} onChange={fetchUsers} /></td>
                       <td className="p-4">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${u.status === "active" ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/20" : "bg-red-500/10 text-red-300 border-red-500/20"}`}>
                           {u.status}

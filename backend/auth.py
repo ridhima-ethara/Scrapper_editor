@@ -106,6 +106,7 @@ async def seed_admin(db):
             "password_hash": hashed,
             "name": "Admin",
             "role": "admin",
+            "roles": ["admin"],
             "status": "active",
             "tasks_completed": 0,
             "tasks_rejected": 0,

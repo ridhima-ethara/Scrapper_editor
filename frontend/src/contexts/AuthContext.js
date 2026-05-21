@@ -38,8 +38,15 @@ export function AuthProvider({ children }) {
     setUser(false);
   };
 
+  const switchRole = async (role) => {
+    const { data } = await axios.post(`${API}/auth/switch-role`, { role }, { withCredentials: true });
+    // Refresh /auth/me so user.role reflects the new active role everywhere.
+    await checkAuth();
+    return data;
+  };
+
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, checkAuth }}>
+    <AuthContext.Provider value={{ user, loading, login, register, logout, checkAuth, switchRole }}>
       {children}
     </AuthContext.Provider>
   );
