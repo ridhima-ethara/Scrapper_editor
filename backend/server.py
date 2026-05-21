@@ -307,6 +307,11 @@ async def list_candidate_videos(
 
 @api_router.get("/videos/categories")
 async def get_categories(user=Depends(current_user_dep)):
+    """Return pre-seeded categories from the categories collection."""
+    cats = await db.categories.find({}, {"_id": 0}).to_list(200)
+    if cats:
+        return cats
+    # Fallback: aggregate from candidate_videos
     pipeline = [
         {"$group": {"_id": {"category": "$category", "subcategory": "$subcategory", "description": "$description"}}},
         {"$group": {
@@ -323,25 +328,27 @@ async def get_categories(user=Depends(current_user_dep)):
 
 
 def generate_search_queries(category: str, subcategory: str, description: str) -> list:
-    base = f"{category} {subcategory}"
+    """Generate short, focused search queries from category data."""
+    # Extract key phrases from description (first few words or key terms)
+    desc_words = description.split()
+    short_desc = " ".join(desc_words[:6]) if len(desc_words) > 6 else description
+    # Remove special chars that confuse search
+    short_desc = short_desc.replace("—", " ").replace("–", " ").replace(",", "")
+    sub_clean = subcategory.replace("&", "and")
+
     queries = [
-        f"{base} {description}",
-        f"{subcategory} {description} tutorial",
-        f"{base} professional footage",
-        f"{category} {description} cinematic",
-        f"{subcategory} {description} high quality",
-        f"{base} documentary",
-        f"{description} {category} real footage",
-        f"{subcategory} professional {description}",
-        f"{base} {description} 1080p",
-        f"{category} {subcategory} demonstration"
+        f"{sub_clean} {short_desc}",
+        f"{sub_clean} video footage",
+        f"{sub_clean} compilation",
+        f"{sub_clean} real footage 1080p",
+        f"{sub_clean} professional video",
     ]
     return queries
 
 
 async def run_yt_search(query: str, max_results: int = 5) -> list:
     cmd = [
-        "yt-dlp",
+        "/root/.venv/bin/yt-dlp",
         f"ytsearch{max_results}:{query}",
         "--dump-json",
         "--no-download",
@@ -353,25 +360,36 @@ async def run_yt_search(query: str, max_results: int = 5) -> list:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
         results = []
         for line in stdout.decode().strip().split('\n'):
             if line.strip():
                 try:
                     data = json.loads(line)
+                    # Handle thumbnails array
+                    thumb = ""
+                    thumbnails = data.get("thumbnails", [])
+                    if thumbnails:
+                        thumb = thumbnails[-1].get("url", "")
+                    if not thumb:
+                        thumb = data.get("thumbnail", "")
+                    if not thumb and data.get("id"):
+                        thumb = f"https://i.ytimg.com/vi/{data['id']}/hqdefault.jpg"
+
                     vid = {
                         "video_id": data.get("id", ""),
-                        "youtube_url": data.get("url", f"https://www.youtube.com/watch?v={data.get('id', '')}"),
+                        "youtube_url": data.get("url", data.get("webpage_url", f"https://www.youtube.com/watch?v={data.get('id', '')}")),
                         "title": data.get("title", ""),
                         "channel_name": data.get("channel", data.get("uploader", "")),
                         "duration": data.get("duration", 0) or 0,
-                        "resolution": f"{data.get('width', 0)}x{data.get('height', 0)}",
+                        "resolution": f"{data.get('width', 0) or 0}x{data.get('height', 0) or 0}",
                         "fps": data.get("fps", 0) or 0,
                         "audio_sample_rate": data.get("asr", 0) or 0,
                         "aspect_ratio": data.get("aspect_ratio", "16:9"),
-                        "thumbnail_url": data.get("thumbnail", ""),
+                        "thumbnail_url": thumb,
                     }
-                    results.append(vid)
+                    if vid["video_id"]:
+                        results.append(vid)
                 except json.JSONDecodeError:
                     continue
         return results
@@ -936,7 +954,59 @@ async def startup():
     await db.bypass_requests.create_index("id", unique=True)
     await db.audit_logs.create_index("timestamp")
     await seed_admin(db)
-    logger.info("Platform started, admin seeded, indexes created")
+    await seed_categories(db)
+    logger.info("Platform started, admin seeded, categories loaded, indexes created")
+
+
+async def seed_categories(database):
+    """Seed categories from the predefined list."""
+    existing = await database.categories.count_documents({})
+    if existing > 0:
+        return
+
+    categories_data = [
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Impacts & Collisions", "description": "Objects striking surfaces, balls bouncing, doors slamming, punches landing — visual impact perfectly synced with audio crack/thud/crash."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Footsteps & Movement Sounds", "description": "Synchronized footstep sounds on various surfaces — tap dancing, walking on gravel, running on pavement, splashing through puddles."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Environmental & Ambient", "description": "Rain on windows, crackling fire, wind through trees, thunderstorms — environmental sounds synced with visual atmosphere."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Cooking & Kitchen Sounds", "description": "Sizzling pans, chopping vegetables, blenders whirring, kettles whistling — kitchen sounds perfectly timed with cooking actions."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Mechanical & Tool Sounds", "description": "Engines revving, gears grinding, power tools buzzing, typewriter clicking — mechanical sounds synced with machine operation."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "ASMR & Ambient", "description": "Soft, close-mic ASMR sounds — tapping, scratching, brushing, crinkling, whispering — with hyper-detailed audio textures synced to gentle visual actions."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Organic & Nature Sounds", "description": "Natural organic sounds synced with visuals — bees buzzing, leaves crunching underfoot, ice cracking, wood snapping, water dripping in cave."},
+        {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Explicit Audio Description", "description": "Prompts that explicitly tag and enumerate audio layers using Audio specifications — forcing the model to generate multiple named sound sources simultaneously."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Two-Person Conversations", "description": "Two people talking with distinct voices, accents, or speech patterns — the dialogue must be clearly attributed and natural."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Group Discussions & Meetings", "description": "Three or more speakers in meetings, debates, family dinners, or group settings with overlapping or sequential dialogue."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Accents & Dialects", "description": "Speakers with distinct regional accents, dialects, or speech mannerisms — Boston vs Texas, British vs Australian, etc."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Narration & Voiceover", "description": "Off-screen narrator describing on-screen action, documentary-style voiceover, or internal monologue over visual scenes."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Comedy & Performance Speech", "description": "Stand-up comedy delivery, improv scenes, sketch comedy dialogue, comedic timing with punchlines and audience reactions."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "News & Professional Speech", "description": "News anchors, press conferences, courtroom proceedings, corporate presentations — formal professional speech delivery."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Object & Character Speech", "description": "Non-human entities speaking — talking animals, animated objects, robots, fantasy creatures, AI assistants — with lip sync or implied vocalization."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Speaking Contexts & Settings", "description": "Diverse real-world speaking situations — street interviews, vloggers, podcasts, protests, lectures, sermons, toddler speech, sign language, tour guides, courtroom testimony."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Professional Service Interactions", "description": "Role-based professional dialogues — doctor/patient, barista/customer, therapist/client, mechanic explaining repair, real estate agent showing home, hairdresser chatting with client."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Dialogue with Background Sound Effects", "description": "Conversations interrupted or accompanied by prominent synchronized sound effects — dishes crashing, phone ringing, car honking, baby crying, alarm going off — dialogue and foley layered together."},
+        {"category": "MULTI_SPEAKER_DIALOGUE", "subcategory": "Emotional Monologue", "description": "Single speaker delivering emotionally charged speech — eulogies, breakup speeches, confessions, victory speeches, apologies — voice trembling, cracking, or soaring with emotion."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Martial Arts & Fighting", "description": "Kung fu, boxing, wrestling, martial arts sparring with rapid exchanges of punches, kicks, blocks, and acrobatic moves."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Extreme & Action Sports", "description": "Skateboarding tricks, surfing big waves, BMX stunts, parkour runs, and other high-adrenaline action sports."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Vehicle Chases & Racing", "description": "Car chases, motorcycle racing, boat pursuits — high-speed vehicle action with drifting, crashes, and near-misses."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Sports Gameplay", "description": "In-game sports action — slam dunks, goal kicks, home runs, touchdown catches with crowd reactions."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Energetic Dance & Choreography", "description": "Fast-paced dance sequences — breakdancing, hip-hop routines, ballet jumps, flash mobs with synchronized movement."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Combat Sports", "description": "Boxing, MMA, wrestling, fencing, judo — competitive combat with referee, ring/cage, scoring, and crowd reactions."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Racing & Speed", "description": "Auto racing, horse racing, cycling sprints, swimming races, track sprints — competitive speed events with timing and finish lines."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Water Sports", "description": "Swimming races, diving, water polo, synchronized swimming, kayaking, sailing, windsurfing, kitesurfing, wakeboarding — aquatic athletic events."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Gymnastics & Acrobatics", "description": "Floor routines, balance beam, uneven bars, vault, rhythmic gymnastics, trampoline, cheerleading, ski jumping — precise athletic movements requiring balance and coordination."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Track & Field", "description": "Sprinting, hurdles, pole vault, high jump, long jump, javelin, shot put, marathon running — Olympic-style athletics events."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Winter & Ice Sports", "description": "Figure skating, downhill skiing, cross-country skiing, curling, speed skating, ski jumping — ice and snow athletic events."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Racket & Individual Sports", "description": "Badminton, squash, table tennis, golf, archery, weightlifting, rock climbing, rowing — individual precision and power sports."},
+        {"category": "HIGH_MOTION_ACTION", "subcategory": "Team & Field Sports", "description": "Cricket, rugby, lacrosse, handball, field hockey, show jumping — team-based field sports with coordinated play."},
+        {"category": "PERSON_EMOTING", "subcategory": "Joy & Excitement", "description": "Laughter, celebration, surprise gifts, good news reactions — overwhelming positive emotion with tears, jumping, hugging."},
+        {"category": "PERSON_EMOTING", "subcategory": "Sadness & Grief", "description": "Crying, mourning, disappointment, heartbreak — subtle and intense expressions of sorrow and loss."},
+        {"category": "PERSON_EMOTING", "subcategory": "Anger & Frustration", "description": "Rage, fury, exasperation — clenched fists, red face, screaming, throwing objects, barely contained anger."},
+        {"category": "PERSON_EMOTING", "subcategory": "Fear & Surprise", "description": "Shock, horror, startle reactions, jump scares — wide eyes, gasps, recoiling, freezing in place."},
+        {"category": "PERSON_EMOTING", "subcategory": "Complex & Mixed Emotions", "description": "Bittersweet moments, nervous excitement, conflicted feelings — subtle expressions that blend multiple emotions simultaneously."},
+        {"category": "PERSON_EMOTING", "subcategory": "Disgust & Discomfort", "description": "Gagging, wincing, recoiling from smell or taste, cringing, squirming — visceral physical reactions to disgusting or uncomfortable stimuli."},
+    ]
+
+    await database.categories.insert_many(categories_data)
+    logger.info(f"Seeded {len(categories_data)} categories")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():

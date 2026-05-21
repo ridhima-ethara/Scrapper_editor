@@ -29,7 +29,7 @@ export default function TaskerWorkspace() {
   const [category, setCategory] = useState("");
   const [subcategory, setSubcategory] = useState("");
   const [description, setDescription] = useState("");
-  const [categories, setCategories] = useState({});
+  const [categoriesData, setCategoriesData] = useState([]);
 
   // Reject dialog
   const [showReject, setShowReject] = useState(false);
@@ -72,7 +72,7 @@ export default function TaskerWorkspace() {
   useEffect(() => {
     if (taskId) loadTask(taskId);
     else {
-      api.get("/videos/categories").then(r => setCategories(r.data)).catch(() => {});
+      api.get("/videos/categories").then(r => setCategoriesData(r.data)).catch(() => {});
     }
   }, [taskId, loadTask]);
 
@@ -161,7 +161,16 @@ export default function TaskerWorkspace() {
 
   // ── No Task: Show assignment form ──
   if (!taskId) {
-    const catKeys = Object.keys(categories);
+    const categoryNames = [...new Set(categoriesData.map(c => c.category))];
+    const subcategories = categoriesData.filter(c => c.category === category);
+
+    const handleCatChange = (val) => { setCategory(val); setSubcategory(""); setDescription(""); };
+    const handleSubChange = (val) => {
+      setSubcategory(val);
+      const match = categoriesData.find(c => c.category === category && c.subcategory === val);
+      if (match) setDescription(match.description);
+    };
+
     return (
       <DashboardLayout title="Workspace">
         <div className="max-w-lg mx-auto">
@@ -172,18 +181,23 @@ export default function TaskerWorkspace() {
             <form onSubmit={assignTask} className="space-y-4">
               <div>
                 <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Category</label>
-                <input data-testid="assign-category" value={category} onChange={e => setCategory(e.target.value)} required placeholder="e.g., Sports" className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2" />
-                {catKeys.length > 0 && <div className="flex flex-wrap gap-1 mt-2">{catKeys.map(c => <button type="button" key={c} onClick={() => setCategory(c)} className="text-xs bg-[#141414] border border-[#1A2222] rounded-sm px-2 py-1 text-[#94A3B8] hover:text-[#F8FAFC]">{c}</button>)}</div>}
+                <select data-testid="assign-category" value={category} onChange={e => handleCatChange(e.target.value)} required className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2.5 appearance-none">
+                  <option value="">Select Category</option>
+                  {categoryNames.map(c => <option key={c} value={c}>{c.replace(/_/g, " ")}</option>)}
+                </select>
               </div>
               <div>
                 <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Subcategory</label>
-                <input data-testid="assign-subcategory" value={subcategory} onChange={e => setSubcategory(e.target.value)} required placeholder="e.g., Football" className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2" />
+                <select data-testid="assign-subcategory" value={subcategory} onChange={e => handleSubChange(e.target.value)} required disabled={!category} className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2.5 appearance-none disabled:opacity-50">
+                  <option value="">Select Sub Category</option>
+                  {subcategories.map(s => <option key={s.subcategory} value={s.subcategory}>{s.subcategory}</option>)}
+                </select>
               </div>
               <div>
                 <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Description</label>
-                <input data-testid="assign-description" value={description} onChange={e => setDescription(e.target.value)} required placeholder="Brief description" className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2" />
+                <textarea data-testid="assign-description" value={description} readOnly rows={3} placeholder="Auto-filled from category selection" className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#94A3B8] placeholder-[#475569] px-3 py-2 resize-none" />
               </div>
-              <button data-testid="assign-task-button" type="submit" disabled={loading} className="w-full bg-[#0D9488] text-white hover:bg-[#14B8A6] rounded-sm transition-colors font-medium text-sm px-4 py-2.5 disabled:opacity-50 flex items-center justify-center gap-2">
+              <button data-testid="assign-task-button" type="submit" disabled={loading || !subcategory} className="w-full bg-[#0D9488] text-white hover:bg-[#14B8A6] rounded-sm transition-colors font-medium text-sm px-4 py-2.5 disabled:opacity-50 flex items-center justify-center gap-2">
                 {loading ? <Spinner size={16} className="animate-spin" /> : <MagnifyingGlass size={16} />}
                 {loading ? "Assigning..." : "Get Task"}
               </button>

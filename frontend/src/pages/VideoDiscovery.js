@@ -1,10 +1,11 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
 import { formatApiError } from "@/lib/utils";
-import { MagnifyingGlass, VideoCamera, Spinner } from "@phosphor-icons/react";
+import { MagnifyingGlass, VideoCamera, Spinner, CaretDown } from "@phosphor-icons/react";
 
 export default function VideoDiscovery() {
+  const [categories, setCategories] = useState([]);
   const [category, setCategory] = useState("");
   const [subcategory, setSubcategory] = useState("");
   const [description, setDescription] = useState("");
@@ -12,6 +13,27 @@ export default function VideoDiscovery() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    api.get("/videos/categories").then(r => setCategories(r.data)).catch(() => {});
+  }, []);
+
+  // Get unique category names
+  const categoryNames = [...new Set(categories.map(c => c.category))];
+  // Get subcategories for selected category
+  const subcategories = categories.filter(c => c.category === category);
+
+  const handleCategoryChange = (val) => {
+    setCategory(val);
+    setSubcategory("");
+    setDescription("");
+  };
+
+  const handleSubcategoryChange = (val) => {
+    setSubcategory(val);
+    const match = categories.find(c => c.category === category && c.subcategory === val);
+    if (match) setDescription(match.description);
+  };
 
   const handleDiscover = async (e) => {
     e.preventDefault();
@@ -40,25 +62,34 @@ export default function VideoDiscovery() {
           <form onSubmit={handleDiscover} className="space-y-4">
             <div>
               <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Category</label>
-              <input
+              <select
                 data-testid="discovery-category"
                 value={category}
-                onChange={e => setCategory(e.target.value)}
+                onChange={e => handleCategoryChange(e.target.value)}
                 required
-                placeholder="e.g., Sports, Cooking, Technology"
-                className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2"
-              />
+                className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2.5 appearance-none"
+              >
+                <option value="">Select Category</option>
+                {categoryNames.map(c => (
+                  <option key={c} value={c}>{c.replace(/_/g, " ")}</option>
+                ))}
+              </select>
             </div>
             <div>
-              <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Subcategory</label>
-              <input
+              <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Sub Category</label>
+              <select
                 data-testid="discovery-subcategory"
                 value={subcategory}
-                onChange={e => setSubcategory(e.target.value)}
+                onChange={e => handleSubcategoryChange(e.target.value)}
                 required
-                placeholder="e.g., Football, Baking, AI"
-                className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2"
-              />
+                disabled={!category}
+                className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2.5 appearance-none disabled:opacity-50"
+              >
+                <option value="">Select Sub Category</option>
+                {subcategories.map(s => (
+                  <option key={s.subcategory} value={s.subcategory}>{s.subcategory}</option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="text-xs uppercase tracking-[0.1em] text-[#94A3B8] mb-1 block">Description</label>
@@ -68,7 +99,7 @@ export default function VideoDiscovery() {
                 onChange={e => setDescription(e.target.value)}
                 required
                 rows={3}
-                placeholder="Describe what kind of videos you're looking for..."
+                placeholder="Description will auto-fill when you select a subcategory..."
                 className="w-full bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] px-3 py-2 resize-none"
               />
             </div>
@@ -83,7 +114,7 @@ export default function VideoDiscovery() {
                 className="w-32 bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] px-3 py-2 focus:outline-none focus:ring-1 focus:ring-[#14B8A6]"
               />
             </div>
-            {error && <div className="p-3 bg-[#EF4444]/10 border border-[#EF4444]/30 rounded-sm text-[#FCA5A5] text-sm">{error}</div>}
+            {error && <div data-testid="discovery-error" className="p-3 bg-[#EF4444]/10 border border-[#EF4444]/30 rounded-sm text-[#FCA5A5] text-sm">{error}</div>}
             <button
               data-testid="discover-button"
               type="submit"
