@@ -15,6 +15,59 @@ const STYLES = ["Exhaustive", "Precise", "Casual", "Narrative", "Creative", "Ter
 const MAX_WORDS = 180;
 const MIN_WORDS = 5;
 
+/**
+ * TrimInputs: uses local text state so user can freely type, validates on blur.
+ */
+function TrimInputs({ trimStart, trimEnd, duration, onStartChange, onEndChange, trimmedDuration }) {
+  const [startText, setStartText] = useState(String(trimStart));
+  const [endText, setEndText] = useState(String(trimEnd));
+
+  // Sync external → local when slider moves
+  useEffect(() => { setStartText(String(trimStart)); }, [trimStart]);
+  useEffect(() => { setEndText(String(trimEnd)); }, [trimEnd]);
+
+  const commitStart = () => {
+    const v = parseFloat(startText);
+    if (!isNaN(v) && v >= 0 && v < trimEnd) { onStartChange(Math.round(v * 10) / 10); }
+    else { setStartText(String(trimStart)); }
+  };
+
+  const commitEnd = () => {
+    const v = parseFloat(endText);
+    if (!isNaN(v) && v > trimStart && v <= duration) { onEndChange(Math.round(v * 10) / 10); }
+    else { setEndText(String(trimEnd)); }
+  };
+
+  const handleKey = (e, commit) => { if (e.key === "Enter") commit(); };
+
+  return (
+    <div className="grid grid-cols-3 gap-3">
+      <div>
+        <label className="text-[10px] text-slate-500 mb-1 block font-semibold">Start (seconds)</label>
+        <input data-testid="trim-start" type="text" inputMode="decimal" value={startText}
+          onChange={e => setStartText(e.target.value)}
+          onBlur={commitStart}
+          onKeyDown={e => handleKey(e, commitStart)}
+          className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-teal-500" />
+      </div>
+      <div>
+        <label className="text-[10px] text-slate-500 mb-1 block font-semibold">End (seconds)</label>
+        <input data-testid="trim-end" type="text" inputMode="decimal" value={endText}
+          onChange={e => setEndText(e.target.value)}
+          onBlur={commitEnd}
+          onKeyDown={e => handleKey(e, commitEnd)}
+          className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-teal-500" />
+      </div>
+      <div>
+        <label className="text-[10px] text-slate-500 mb-1 block font-semibold">Clip Duration</label>
+        <div className={`w-full border rounded-lg text-sm font-mono px-3 py-2.5 text-center font-bold ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/5" : "border-red-500/40 text-red-400 bg-red-500/5"}`}>
+          {trimmedDuration.toFixed(1)}s
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function TaskerWorkspace() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -318,26 +371,11 @@ export default function TaskerWorkspace() {
               />
 
               {/* Precise Inputs — synced with slider */}
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="text-[10px] text-slate-500 mb-1 block font-semibold">Start (seconds)</label>
-                  <input data-testid="trim-start" type="number" step="0.1" min={0} max={task.duration} value={trimStart}
-                    onChange={e => { const v = parseFloat(e.target.value) || 0; if (v >= 0 && v < trimEnd - 0.5) setTrimStart(v); }}
-                    className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-teal-500" />
-                </div>
-                <div>
-                  <label className="text-[10px] text-slate-500 mb-1 block font-semibold">End (seconds)</label>
-                  <input data-testid="trim-end" type="number" step="0.1" min={0} max={task.duration} value={trimEnd}
-                    onChange={e => { const v = parseFloat(e.target.value) || 0; if (v > trimStart + 0.5 && v <= (task.duration || 1000)) setTrimEnd(v); }}
-                    className="w-full bg-[#080808] border border-[#1A2222] rounded-lg text-sm font-mono text-white px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-teal-500" />
-                </div>
-                <div>
-                  <label className="text-[10px] text-slate-500 mb-1 block font-semibold">Clip Duration</label>
-                  <div className={`w-full border rounded-lg text-sm font-mono px-3 py-2.5 text-center font-bold ${trimmedDuration >= 8 && trimmedDuration <= 15 ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/5" : "border-red-500/40 text-red-400 bg-red-500/5"}`}>
-                    {trimmedDuration.toFixed(1)}s
-                  </div>
-                </div>
-              </div>
+              <TrimInputs
+                trimStart={trimStart} trimEnd={trimEnd} duration={task.duration || 60}
+                onStartChange={setTrimStart} onEndChange={setTrimEnd}
+                trimmedDuration={trimmedDuration}
+              />
 
               {/* Preview */}
               <div className="bg-[#080808] border border-[#1A2222] rounded-xl p-3">
