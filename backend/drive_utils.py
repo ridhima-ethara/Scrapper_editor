@@ -153,7 +153,7 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
     duration = trim_end - trim_start
 
     cmd = [
-        "ffmpeg", "-y",
+        "/usr/bin/ffmpeg", "-y",
         "-ss", str(trim_start),
         "-i", input_path,
         "-t", str(duration),
@@ -169,7 +169,10 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             logger.info(f"FFmpeg trim OK: {output_path} ({os.path.getsize(output_path)} bytes)")
             return output_path
-        logger.error(f"FFmpeg trim produced no output for {task_id}")
+        # Clean up empty/broken file
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        logger.error(f"FFmpeg trim produced no valid output for {task_id}")
         return None
     except Exception as e:
         logger.error(f"FFmpeg trim error: {e}")

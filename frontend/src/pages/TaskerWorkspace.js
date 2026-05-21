@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
 import { formatApiError } from "@/lib/utils";
@@ -119,9 +119,29 @@ export default function TaskerWorkspace() {
   }, []);
 
   useEffect(() => {
-    if (taskId) loadTask(taskId);
+    if (taskId) {
+      // Reset stale state when switching to a new task so the video player
+      // and form fields reload cleanly instead of carrying over previous task data.
+      setTask(null);
+      setError("");
+      setSuccess("");
+      setLinterResult(null);
+      setPrompt("");
+      setTopic("");
+      setStyle("Precise");
+      loadTask(taskId);
+    }
     else api.get("/videos/categories").then(r => setCategoriesData(r.data)).catch(() => {});
   }, [taskId, loadTask]);
+
+  // Stable video URL: only changes when the task id or its trimmed file changes.
+  // Using Date.now() in the src caused the <video> to fully reload (and autoplay
+  // from the start) on every parent re-render — e.g. while typing in the prompt.
+  const videoSrc = useMemo(() => {
+    if (!task?.id) return null;
+    const cacheKey = encodeURIComponent(task.trimmed_path || task.updated_at || task.id);
+    return `${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?v=${cacheKey}`;
+  }, [task?.id, task?.trimmed_path, task?.updated_at]);
 
   // Poll download status until complete (works on ANY step, not just TRIM)
   useEffect(() => {
@@ -261,13 +281,18 @@ export default function TaskerWorkspace() {
     try {
       const { data } = await api.post("/tasks/auto-next", { category: task.category, subcategory: task.subcategory, description: task.description || "" });
       if (data.task) {
+        // Navigate to the new task within the workspace — URL change triggers state reset.
         navigate(`/workspace?task=${data.task.id}`);
         setSuccess(""); setError("");
       } else {
-        setSuccess("No more tasks available.");
-        setTimeout(() => navigate("/"), 2000);
+        // No more tasks in this category — stay on the workspace and inform the user.
+        setSuccess("No more tasks available in this category. Pick a new category to continue.");
+        setTimeout(() => navigate("/workspace"), 1800);
       }
-    } catch { navigate("/"); }
+    } catch (err) {
+      // Do NOT bounce to the dashboard on transient errors — keep the user in the workspace.
+      setError("Couldn't load the next task automatically. Click 'Next Task' to retry.");
+    }
   };
 
   // ── No Task: Assignment form ──
@@ -329,9 +354,9 @@ export default function TaskerWorkspace() {
             {/* After trim: ONLY show cached trimmed video (never YouTube) */}
             {(step === "METADATA" || step === "PROMPT_QC" || step === "QR_REVIEW" || step === "COMPLETE") ? (
               task.download_status === "completed" && task.trimmed_path ? (
-                <video data-testid="video-player" controls autoPlay className="w-full h-full object-contain bg-black"
+                <video data-testid="video-player" controls preload="metadata" className="w-full h-full object-contain bg-black"
                   key={`local-${task.id}-${task.trimmed_path}`}
-                  src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?t=${Date.now()}`} />
+                  src={videoSrc} />
               ) : task.download_status === "downloading" ? (
                 <div className="flex flex-col items-center gap-3 p-8">
                   <Spinner size={36} className="animate-spin text-teal-400" />
@@ -352,9 +377,9 @@ export default function TaskerWorkspace() {
             ) : (
               /* REVIEW/TRIM: Show YouTube embed */
               task.download_status === "completed" && task.trimmed_path ? (
-                <video data-testid="video-player" controls className="w-full h-full object-contain bg-black"
+                <video data-testid="video-player" controls preload="metadata" className="w-full h-full object-contain bg-black"
                   key={`local-${task.id}`}
-                  src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?t=${Date.now()}`} />
+                  src={videoSrc} />
               ) : task.download_status === "downloading" ? (
                 <div className="flex flex-col items-center gap-3">
                   <Spinner size={32} className="animate-spin text-teal-400" />

@@ -31,3 +31,8 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 - Export (CSV/Excel) integrated in Submissions, tasker performance analytics
 - Retrim, reject task mid-flow, auto-next task after submit
 - Approved video record saved to approved_videos collection with full metadata
+
+## Recent Fixes (Feb 2026)
+- **Video auto-restart bug**: `<video>` src no longer uses `Date.now()` on every render. Memoized via `useMemo` keyed to `task.id` + `trimmed_path`. Removed `autoPlay` so video starts only when tasker clicks play. Typing in Prompt/Topic/Style no longer restarts the clip.
+- **Submit redirect bug**: After submit, `autoNextTask` no longer navigates to `/` on errors or empty queue. It stays on the workspace and either loads the next task or shows a friendly inline message.
+- **State reset on task switch**: When `taskId` changes, stale state (prompt, topic, linter, success/error) is cleared before `loadTask`, ensuring a clean editing surface for each new task.

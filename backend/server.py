@@ -639,8 +639,11 @@ async def _background_section_download(task_id, video_id, youtube_url, trim_star
         # Step 1: Download full video (with cache + fallback strategies)
         full_path = await download_video(video_id, youtube_url)
         if not full_path:
+            logger.error(f"[Task {task_id}] Download failed for {video_id}")
             await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
             return
+
+        logger.info(f"[Task {task_id}] Downloaded: {full_path}")
 
         # Step 2: FFmpeg trim
         trimmed_path = await trim_video_ffmpeg(full_path, task_id, video_id, trim_start, trim_end)
@@ -651,6 +654,7 @@ async def _background_section_download(task_id, video_id, youtube_url, trim_star
             }})
             logger.info(f"[Task {task_id}] Trim complete: {trimmed_path}")
         else:
+            logger.error(f"[Task {task_id}] FFmpeg trim failed")
             await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
 
     except Exception as e:
