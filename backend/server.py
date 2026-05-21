@@ -1,88 +1,942 @@
-from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
+
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, UploadFile, File, Query
+from fastapi.responses import StreamingResponse
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from bson import ObjectId
+import os
+import logging
+import json
+import uuid
+import asyncio
+import subprocess
+import tempfile
+import re
+from datetime import datetime, timezone, timedelta
+from typing import Optional, List
+
+from auth import (
+    hash_password, verify_password, create_access_token, create_refresh_token,
+    get_current_user, require_role, check_brute_force, record_failed_attempt,
+    clear_failed_attempts, seed_admin, get_jwt_secret
+)
+from models import (
+    UserRegister, UserLogin, RoleUpdate, StatusUpdate,
+    VideoDiscoveryRequest, TaskAssignRequest, VideoReviewAction, TrimRequest,
+    MetadataForm, PromptSubmit, BypassRequest, QRReviewAction,
+    ExportRequest, ServiceAccountUpload
+)
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
 app = FastAPI()
-
-# Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# ─────────── Helper: Current User Dependency ───────────
+async def current_user_dep(request: Request):
+    return await get_current_user(request, db)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+async def admin_dep(request: Request):
+    user = await get_current_user(request, db)
+    return require_role("admin")(user)
 
-# Add your routes to the router instead of directly to app
+async def tasker_dep(request: Request):
+    user = await get_current_user(request, db)
+    return require_role("admin", "tasker")(user)
+
+async def qr_dep(request: Request):
+    user = await get_current_user(request, db)
+    return require_role("admin", "qr")(user)
+
+# ─────────── Helper: Audit Log ───────────
+async def log_audit(user_id: str, user_email: str, action: str, details: str = ""):
+    await db.audit_logs.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "user_email": user_email,
+        "action": action,
+        "details": details,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    })
+
+# ─────────── Helper: Serialize MongoDB doc ───────────
+def serialize_doc(doc):
+    if doc is None:
+        return None
+    doc["_id"] = str(doc["_id"])
+    return doc
+
+def serialize_docs(docs):
+    return [serialize_doc(d) for d in docs]
+
+
+# ══════════════════════════════════════════════════════
+#  AUTH ROUTES
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/auth/register")
+async def register(body: UserRegister, response: Response):
+    email = body.email.strip().lower()
+    if not email.endswith("@ethara.ai"):
+        raise HTTPException(status_code=400, detail="Only @ethara.ai email addresses are allowed")
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    hashed = hash_password(body.password)
+    user_doc = {
+        "email": email,
+        "password_hash": hashed,
+        "name": body.name.strip(),
+        "role": "pending",
+        "status": "active",
+        "tasks_completed": 0,
+        "tasks_rejected": 0,
+        "performance_score": 100,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    result = await db.users.insert_one(user_doc)
+    user_id = str(result.inserted_id)
+    access_token = create_access_token(user_id, email, "pending")
+    refresh_token = create_refresh_token(user_id)
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    await log_audit(user_id, email, "USER_REGISTERED", f"User {body.name} registered")
+    return {"_id": user_id, "email": email, "name": body.name.strip(), "role": "pending", "status": "active"}
+
+@api_router.post("/auth/login")
+async def login(body: UserLogin, request: Request, response: Response):
+    email = body.email.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
+    identifier = f"{client_ip}:{email}"
+    await check_brute_force(db, identifier)
+    user = await db.users.find_one({"email": email})
+    if not user:
+        await record_failed_attempt(db, identifier)
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not verify_password(body.password, user["password_hash"]):
+        await record_failed_attempt(db, identifier)
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if user.get("status") == "inactive":
+        raise HTTPException(status_code=403, detail="Account deactivated. Contact admin.")
+    await clear_failed_attempts(db, identifier)
+    user_id = str(user["_id"])
+    access_token = create_access_token(user_id, email, user.get("role", "pending"))
+    refresh_token = create_refresh_token(user_id)
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    return {
+        "_id": user_id, "email": email, "name": user.get("name", ""),
+        "role": user.get("role", "pending"), "status": user.get("status", "active")
+    }
+
+@api_router.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/")
+    return {"message": "Logged out"}
+
+@api_router.get("/auth/me")
+async def get_me(user=Depends(current_user_dep)):
+    return user
+
+@api_router.post("/auth/refresh")
+async def refresh_token(request: Request, response: Response):
+    import jwt as pyjwt
+    token = request.cookies.get("refresh_token")
+    if not token:
+        raise HTTPException(status_code=401, detail="No refresh token")
+    try:
+        payload = pyjwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
+        if payload.get("type") != "refresh":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        user_id = str(user["_id"])
+        access_token = create_access_token(user_id, user["email"], user.get("role", "pending"))
+        response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
+        return {"message": "Token refreshed"}
+    except pyjwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Refresh token expired")
+    except pyjwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+
+# ══════════════════════════════════════════════════════
+#  ADMIN: USER MANAGEMENT
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/admin/users")
+async def list_users(user=Depends(admin_dep)):
+    users = await db.users.find({}, {"password_hash": 0}).to_list(1000)
+    return serialize_docs(users)
+
+@api_router.put("/admin/users/{user_id}/role")
+async def update_user_role(user_id: str, body: RoleUpdate, user=Depends(admin_dep)):
+    if body.role not in ["admin", "tasker", "qr", "pending"]:
+        raise HTTPException(status_code=400, detail="Invalid role")
+    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"role": body.role}})
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    target_user = await db.users.find_one({"_id": ObjectId(user_id)})
+    await log_audit(user["_id"], user["email"], "ROLE_ASSIGNED", f"Assigned role '{body.role}' to {target_user['email']}")
+    return {"message": f"Role updated to {body.role}"}
+
+@api_router.put("/admin/users/{user_id}/status")
+async def update_user_status(user_id: str, body: StatusUpdate, user=Depends(admin_dep)):
+    if body.status not in ["active", "inactive"]:
+        raise HTTPException(status_code=400, detail="Invalid status")
+    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"status": body.status}})
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    await log_audit(user["_id"], user["email"], "USER_STATUS_CHANGED", f"User {user_id} status changed to {body.status}")
+    return {"message": f"Status updated to {body.status}"}
+
+
+# ══════════════════════════════════════════════════════
+#  ADMIN: DASHBOARD METRICS
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/admin/metrics")
+async def get_dashboard_metrics(user=Depends(admin_dep)):
+    total_users = await db.users.count_documents({})
+    active_users = await db.users.count_documents({"status": "active"})
+    role_dist = {}
+    for role in ["admin", "tasker", "qr", "pending"]:
+        role_dist[role] = await db.users.count_documents({"role": role})
+
+    total_videos = await db.candidate_videos.count_documents({})
+    approved_videos = await db.candidate_videos.count_documents({"status": "APPROVED"})
+    rejected_videos = await db.candidate_videos.count_documents({"status": "REJECTED"})
+    blacklisted_videos = await db.blacklisted_videos.count_documents({})
+    pending_videos = await db.candidate_videos.count_documents({"status": {"$in": ["NEW", "IN_REVIEW"]}})
+
+    total_tasks = await db.tasks.count_documents({})
+    completed_tasks = await db.tasks.count_documents({"status": "APPROVED"})
+    pending_tasks = await db.tasks.count_documents({"status": {"$in": ["IN_PROGRESS", "SUBMITTED", "SBQ_TASK"]}})
+
+    return {
+        "user_metrics": {
+            "total": total_users,
+            "active": active_users,
+            "role_distribution": role_dist
+        },
+        "dataset_metrics": {
+            "total_videos": total_videos,
+            "approved": approved_videos,
+            "rejected": rejected_videos,
+            "blacklisted": blacklisted_videos,
+            "pending": pending_videos
+        },
+        "productivity": {
+            "total_tasks": total_tasks,
+            "completed": completed_tasks,
+            "pending": pending_tasks
+        }
+    }
+
+
+# ══════════════════════════════════════════════════════
+#  ADMIN: SUBMISSIONS VIEW
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/admin/submissions")
+async def get_submissions(status: str = "APPROVED", user=Depends(admin_dep)):
+    if status == "BLACKLISTED":
+        items = await db.blacklisted_videos.find({}, {"_id": 0}).to_list(500)
+        return items
+    tasks = await db.tasks.find({"status": status}).to_list(500)
+    return serialize_docs(tasks)
+
+
+# ══════════════════════════════════════════════════════
+#  VIDEO DISCOVERY ENGINE
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/videos/discover")
+async def discover_videos(body: VideoDiscoveryRequest, user=Depends(admin_dep)):
+    queries = generate_search_queries(body.category, body.subcategory, body.description)
+    discovered = []
+    for query in queries[:5]:
+        try:
+            results = await run_yt_search(query, max_results=body.max_results // len(queries[:5]))
+            for vid in results:
+                existing = await db.candidate_videos.find_one({"video_id": vid["video_id"]})
+                if not existing:
+                    vid["category"] = body.category
+                    vid["subcategory"] = body.subcategory
+                    vid["description"] = body.description
+                    vid["status"] = "NEW"
+                    vid["created_at"] = datetime.now(timezone.utc).isoformat()
+                    await db.candidate_videos.insert_one(vid)
+                    discovered.append(vid["video_id"])
+        except Exception as e:
+            logger.error(f"Discovery error for query '{query}': {e}")
+    await log_audit(user["_id"], user["email"], "VIDEO_DISCOVERY", f"Discovered {len(discovered)} videos for {body.category}/{body.subcategory}")
+    return {"discovered_count": len(discovered), "queries_used": queries[:5]}
+
+@api_router.get("/videos/candidates")
+async def list_candidate_videos(
+    status: Optional[str] = None,
+    category: Optional[str] = None,
+    page: int = 1,
+    limit: int = 20,
+    user=Depends(current_user_dep)
+):
+    query = {}
+    if status:
+        query["status"] = status
+    if category:
+        query["category"] = category
+    skip = (page - 1) * limit
+    total = await db.candidate_videos.count_documents(query)
+    videos = await db.candidate_videos.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    return {"videos": videos, "total": total, "page": page, "limit": limit}
+
+@api_router.get("/videos/categories")
+async def get_categories(user=Depends(current_user_dep)):
+    pipeline = [
+        {"$group": {"_id": {"category": "$category", "subcategory": "$subcategory", "description": "$description"}}},
+        {"$group": {
+            "_id": "$_id.category",
+            "subcategories": {"$addToSet": {"subcategory": "$_id.subcategory", "description": "$_id.description"}}
+        }}
+    ]
+    results = await db.candidate_videos.aggregate(pipeline).to_list(100)
+    categories = {}
+    for r in results:
+        cat = r["_id"]
+        categories[cat] = [{"subcategory": s["subcategory"], "description": s["description"]} for s in r["subcategories"]]
+    return categories
+
+
+def generate_search_queries(category: str, subcategory: str, description: str) -> list:
+    base = f"{category} {subcategory}"
+    queries = [
+        f"{base} {description}",
+        f"{subcategory} {description} tutorial",
+        f"{base} professional footage",
+        f"{category} {description} cinematic",
+        f"{subcategory} {description} high quality",
+        f"{base} documentary",
+        f"{description} {category} real footage",
+        f"{subcategory} professional {description}",
+        f"{base} {description} 1080p",
+        f"{category} {subcategory} demonstration"
+    ]
+    return queries
+
+
+async def run_yt_search(query: str, max_results: int = 5) -> list:
+    cmd = [
+        "yt-dlp",
+        f"ytsearch{max_results}:{query}",
+        "--dump-json",
+        "--no-download",
+        "--flat-playlist",
+        "--no-warnings",
+        "--quiet"
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        results = []
+        for line in stdout.decode().strip().split('\n'):
+            if line.strip():
+                try:
+                    data = json.loads(line)
+                    vid = {
+                        "video_id": data.get("id", ""),
+                        "youtube_url": data.get("url", f"https://www.youtube.com/watch?v={data.get('id', '')}"),
+                        "title": data.get("title", ""),
+                        "channel_name": data.get("channel", data.get("uploader", "")),
+                        "duration": data.get("duration", 0) or 0,
+                        "resolution": f"{data.get('width', 0)}x{data.get('height', 0)}",
+                        "fps": data.get("fps", 0) or 0,
+                        "audio_sample_rate": data.get("asr", 0) or 0,
+                        "aspect_ratio": data.get("aspect_ratio", "16:9"),
+                        "thumbnail_url": data.get("thumbnail", ""),
+                    }
+                    results.append(vid)
+                except json.JSONDecodeError:
+                    continue
+        return results
+    except asyncio.TimeoutError:
+        logger.error(f"yt-dlp search timed out for: {query}")
+        return []
+    except Exception as e:
+        logger.error(f"yt-dlp search error: {e}")
+        return []
+
+
+# ══════════════════════════════════════════════════════
+#  TASK ASSIGNMENT ENGINE
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/tasks/assign")
+async def assign_task(body: TaskAssignRequest, user=Depends(tasker_dep)):
+    query = {
+        "category": body.category,
+        "subcategory": body.subcategory,
+        "status": "NEW"
+    }
+    video = await db.candidate_videos.find_one_and_update(
+        query,
+        {"$set": {
+            "status": "IN_REVIEW",
+            "locked_by": user["_id"],
+            "locked_at": datetime.now(timezone.utc).isoformat()
+        }},
+        return_document=True
+    )
+    if not video:
+        raise HTTPException(status_code=404, detail="No available videos for this category")
+
+    task_doc = {
+        "id": str(uuid.uuid4()),
+        "video_id": video["video_id"],
+        "youtube_url": video["youtube_url"],
+        "title": video.get("title", ""),
+        "channel_name": video.get("channel_name", ""),
+        "thumbnail_url": video.get("thumbnail_url", ""),
+        "duration": video.get("duration", 0),
+        "resolution": video.get("resolution", ""),
+        "fps": video.get("fps", 0),
+        "category": body.category,
+        "subcategory": body.subcategory,
+        "description": body.description,
+        "tasker_id": user["_id"],
+        "tasker_name": user.get("name", ""),
+        "tasker_email": user.get("email", ""),
+        "status": "IN_PROGRESS",
+        "step": "REVIEW",
+        "trim_start": None,
+        "trim_end": None,
+        "trimmed_duration": None,
+        "drive_link": None,
+        "drive_file_id": None,
+        "topic": "",
+        "prompt": "",
+        "style": "Precise",
+        "linter_result": None,
+        "bypass_requested": False,
+        "bypass_status": None,
+        "qr_remarks": "",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.tasks.insert_one(task_doc)
+    await log_audit(user["_id"], user["email"], "TASK_ASSIGNED", f"Task assigned for video {video['video_id']}")
+    task_doc.pop("_id", None)
+    return task_doc
+
+@api_router.get("/tasks/my")
+async def get_my_tasks(status: Optional[str] = None, user=Depends(tasker_dep)):
+    query = {"tasker_id": user["_id"]}
+    if status:
+        query["status"] = status
+    tasks = await db.tasks.find(query, {"_id": 0}).sort("updated_at", -1).to_list(100)
+    return tasks
+
+@api_router.get("/tasks/{task_id}")
+async def get_task(task_id: str, user=Depends(current_user_dep)):
+    task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+# ══════════════════════════════════════════════════════
+#  TASKER WORKFLOW
+# ══════════════════════════════════════════════════════
+
+# Step 1: Video Review (approve/reject)
+@api_router.post("/tasks/{task_id}/review")
+async def review_video(task_id: str, body: VideoReviewAction, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    if body.action == "approve":
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "step": "TRIM",
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }})
+        await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "APPROVED"}})
+        await log_audit(user["_id"], user["email"], "VIDEO_APPROVED", f"Video {task['video_id']} approved")
+        return {"message": "Video approved, proceed to trimming"}
+
+    elif body.action == "reject":
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "status": "REJECTED",
+            "step": "REJECTED",
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }})
+        await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "REJECTED"}})
+        await db.blacklisted_videos.insert_one({
+            "video_id": task["video_id"],
+            "youtube_url": task["youtube_url"],
+            "title": task.get("title", ""),
+            "reason": body.reject_reason or "Unknown",
+            "comment": body.reject_comment or "",
+            "rejected_by": user["email"],
+            "rejected_at": datetime.now(timezone.utc).isoformat()
+        })
+        await log_audit(user["_id"], user["email"], "VIDEO_REJECTED", f"Video {task['video_id']} rejected: {body.reject_reason}")
+        return {"message": "Video rejected and blacklisted"}
+
+    raise HTTPException(status_code=400, detail="Invalid action")
+
+# Step 2: Video Trimming
+@api_router.post("/tasks/{task_id}/trim")
+async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    trimmed_duration = body.trim_end - body.trim_start
+    if trimmed_duration < 8 or trimmed_duration > 15:
+        raise HTTPException(status_code=400, detail="Trimmed duration must be 8-15 seconds")
+
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "trim_start": body.trim_start,
+        "trim_end": body.trim_end,
+        "trimmed_duration": trimmed_duration,
+        "step": "METADATA",
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await log_audit(user["_id"], user["email"], "VIDEO_TRIMMED", f"Task {task_id}: {body.trim_start}s - {body.trim_end}s")
+    return {"message": "Trim saved", "trimmed_duration": trimmed_duration}
+
+# Step 3: Metadata Form
+@api_router.post("/tasks/{task_id}/metadata")
+async def save_metadata(task_id: str, body: MetadataForm, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "topic": body.topic,
+        "prompt": body.prompt,
+        "resolution": body.resolution,
+        "fps": body.fps,
+        "style": body.style,
+        "step": "PROMPT_QC",
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await log_audit(user["_id"], user["email"], "METADATA_SAVED", f"Task {task_id} metadata saved")
+    return {"message": "Metadata saved"}
+
+# Step 4: Prompt Linter Check
+@api_router.post("/tasks/{task_id}/lint")
+async def lint_prompt(task_id: str, body: PromptSubmit, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    errors = run_prompt_linter(body.prompt)
+    passed = len(errors) == 0
+    linter_result = {"passed": passed, "errors": errors}
+
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "prompt": body.prompt,
+        "linter_result": linter_result,
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    return linter_result
+
+def run_prompt_linter(prompt: str) -> list:
+    errors = []
+    if not prompt or not prompt.strip():
+        errors.append({"type": "PROMPT_QUALITY", "message": "Prompt cannot be empty"})
+        return errors
+
+    # Grammar checks
+    if not prompt[0].isupper():
+        errors.append({"type": "GRAMMAR", "message": "Prompt should start with a capital letter"})
+    if not prompt.strip().endswith('.'):
+        errors.append({"type": "GRAMMAR", "message": "Prompt should end with a period"})
+
+    # Sentence structure
+    words = prompt.split()
+    if len(words) < 5:
+        errors.append({"type": "PROMPT_QUALITY", "message": "Prompt is too short. Minimum 5 words required."})
+
+    # Placeholder/gibberish detection
+    gibberish_patterns = ["lorem ipsum", "test test", "asdf", "placeholder", "todo", "xxx", "yyy"]
+    prompt_lower = prompt.lower()
+    for pattern in gibberish_patterns:
+        if pattern in prompt_lower:
+            errors.append({"type": "PROMPT_QUALITY", "message": f"Prompt contains placeholder text: '{pattern}'"})
+
+    # Spelling basic check - repeated characters
+    if re.search(r'(.)\1{3,}', prompt):
+        errors.append({"type": "SPELLING", "message": "Prompt contains repeated characters"})
+
+    # Check for meaningful content
+    if len(set(words)) < 3:
+        errors.append({"type": "PROMPT_QUALITY", "message": "Prompt lacks meaningful variety in words"})
+
+    return errors
+
+
+# Step 5: Bypass Request
+@api_router.post("/tasks/{task_id}/bypass")
+async def request_bypass(task_id: str, body: BypassRequest, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    bypass_doc = {
+        "id": str(uuid.uuid4()),
+        "task_id": task_id,
+        "tasker_id": user["_id"],
+        "tasker_email": user["email"],
+        "reason": body.reason,
+        "comments": body.comments,
+        "status": "PENDING",
+        "reviewed_by": None,
+        "review_remarks": "",
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.bypass_requests.insert_one(bypass_doc)
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "bypass_requested": True,
+        "bypass_status": "PENDING",
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await log_audit(user["_id"], user["email"], "BYPASS_REQUESTED", f"Task {task_id}: {body.reason}")
+    bypass_doc.pop("_id", None)
+    return bypass_doc
+
+# Step 6: Submit Task
+@api_router.post("/tasks/{task_id}/submit")
+async def submit_task(task_id: str, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    linter = task.get("linter_result")
+    bypass_status = task.get("bypass_status")
+    if not linter or (not linter.get("passed") and bypass_status != "APPROVED"):
+        raise HTTPException(status_code=400, detail="Cannot submit: linter checks must pass or bypass must be approved")
+
+    if not task.get("prompt") or not task.get("topic"):
+        raise HTTPException(status_code=400, detail="Cannot submit: prompt and topic are required")
+
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "status": "SUBMITTED",
+        "step": "QR_REVIEW",
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted for QR review")
+    return {"message": "Task submitted for QR review"}
+
+
+# ══════════════════════════════════════════════════════
+#  QR REVIEW
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/qr/tasks")
+async def get_qr_tasks(status: Optional[str] = "SUBMITTED", user=Depends(qr_dep)):
+    query = {"status": status}
+    tasks = await db.tasks.find(query, {"_id": 0}).sort("submitted_at", -1).to_list(200)
+    return tasks
+
+@api_router.post("/qr/tasks/{task_id}/review")
+async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep)):
+    task = await db.tasks.find_one({"id": task_id})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    if body.action == "approve":
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "status": "APPROVED",
+            "step": "COMPLETE",
+            "qr_reviewer_id": user["_id"],
+            "qr_reviewer_email": user["email"],
+            "qr_remarks": body.remarks,
+            "approved_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }})
+        await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_completed": 1}})
+        await log_audit(user["_id"], user["email"], "TASK_APPROVED", f"Task {task_id} approved")
+        return {"message": "Task approved"}
+
+    elif body.action == "reject_prompt":
+        if not body.remarks:
+            raise HTTPException(status_code=400, detail="Remarks required for rejection")
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "status": "SBQ_TASK",
+            "step": "PROMPT_QC",
+            "qr_reviewer_id": user["_id"],
+            "qr_reviewer_email": user["email"],
+            "qr_remarks": body.remarks,
+            "linter_result": None,
+            "bypass_requested": False,
+            "bypass_status": None,
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }})
+        await db.prompt_revisions.insert_one({
+            "task_id": task_id,
+            "previous_prompt": task.get("prompt", ""),
+            "rejected_by": user["email"],
+            "remarks": body.remarks,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        })
+        await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_rejected": 1}})
+        await log_audit(user["_id"], user["email"], "PROMPT_REJECTED", f"Task {task_id} prompt rejected: {body.remarks}")
+        return {"message": "Prompt rejected, sent back to tasker"}
+
+    elif body.action == "reject_video":
+        if not body.remarks:
+            raise HTTPException(status_code=400, detail="Remarks required for rejection")
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "status": "REJECTED",
+            "step": "REJECTED",
+            "qr_reviewer_id": user["_id"],
+            "qr_reviewer_email": user["email"],
+            "qr_remarks": body.remarks,
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }})
+        await db.blacklisted_videos.insert_one({
+            "video_id": task["video_id"],
+            "youtube_url": task["youtube_url"],
+            "title": task.get("title", ""),
+            "reason": body.remarks,
+            "rejected_by": user["email"],
+            "rejected_at": datetime.now(timezone.utc).isoformat()
+        })
+        await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "BLACKLISTED"}})
+        await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_rejected": 1}})
+        await log_audit(user["_id"], user["email"], "VIDEO_REJECTED_QR", f"Task {task_id} video rejected: {body.remarks}")
+        return {"message": "Video rejected and blacklisted"}
+
+    raise HTTPException(status_code=400, detail="Invalid action")
+
+
+# ══════════════════════════════════════════════════════
+#  BYPASS QUEUE
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/bypass/pending")
+async def get_pending_bypasses(user=Depends(qr_dep)):
+    bypasses = await db.bypass_requests.find({"status": "PENDING"}, {"_id": 0}).to_list(100)
+    return bypasses
+
+@api_router.post("/bypass/{bypass_id}/review")
+async def review_bypass(bypass_id: str, action: str = Query(...), remarks: str = Query(""), user=Depends(qr_dep)):
+    bypass = await db.bypass_requests.find_one({"id": bypass_id})
+    if not bypass:
+        raise HTTPException(status_code=404, detail="Bypass request not found")
+
+    new_status = "APPROVED" if action == "approve" else "REJECTED"
+    await db.bypass_requests.update_one({"id": bypass_id}, {"$set": {
+        "status": new_status,
+        "reviewed_by": user["email"],
+        "review_remarks": remarks,
+        "reviewed_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await db.tasks.update_one({"id": bypass["task_id"]}, {"$set": {
+        "bypass_status": new_status,
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await log_audit(user["_id"], user["email"], f"BYPASS_{new_status}", f"Bypass {bypass_id} for task {bypass['task_id']}")
+    return {"message": f"Bypass {new_status.lower()}"}
+
+
+# ══════════════════════════════════════════════════════
+#  PERFORMANCE ANALYTICS
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/analytics/taskers")
+async def get_tasker_analytics(user=Depends(qr_dep)):
+    taskers = await db.users.find({"role": "tasker"}, {"password_hash": 0}).to_list(200)
+    analytics = []
+    for tasker in taskers:
+        tid = str(tasker["_id"])
+        assigned = await db.tasks.count_documents({"tasker_id": tid})
+        submitted = await db.tasks.count_documents({"tasker_id": tid, "status": {"$in": ["SUBMITTED", "APPROVED"]}})
+        prompt_rejections = await db.tasks.count_documents({"tasker_id": tid, "status": "SBQ_TASK"})
+        video_rejections = await db.tasks.count_documents({"tasker_id": tid, "status": "REJECTED"})
+        approved = await db.tasks.count_documents({"tasker_id": tid, "status": "APPROVED"})
+        approval_rate = (approved / submitted * 100) if submitted > 0 else 0
+        analytics.append({
+            "tasker_id": tid,
+            "name": tasker.get("name", ""),
+            "email": tasker.get("email", ""),
+            "tasks_assigned": assigned,
+            "tasks_submitted": submitted,
+            "prompt_rejections": prompt_rejections,
+            "video_rejections": video_rejections,
+            "approval_rate": round(approval_rate, 1),
+            "status": tasker.get("status", "active")
+        })
+    return analytics
+
+
+# ══════════════════════════════════════════════════════
+#  EXPORT SYSTEM
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/export")
+async def export_data(body: ExportRequest, user=Depends(admin_dep)):
+    import pandas as pd
+    import io
+
+    tasks = await db.tasks.find({"status": "APPROVED"}, {"_id": 0}).to_list(5000)
+    if not tasks:
+        raise HTTPException(status_code=404, detail="No approved tasks to export")
+
+    rows = []
+    for t in tasks:
+        rows.append({
+            "candidate_email": t.get("tasker_email", ""),
+            "item_id": t.get("id", ""),
+            "category": t.get("category", ""),
+            "sub_category": t.get("subcategory", ""),
+            "description": t.get("description", ""),
+            "youtube_link": t.get("youtube_url", ""),
+            "topic": t.get("topic", ""),
+            "drive_link": t.get("drive_link", ""),
+            "prompt": t.get("prompt", ""),
+            "video_file": t.get("video_id", ""),
+            "duration_seconds": t.get("trimmed_duration", ""),
+            "resolution": t.get("resolution", ""),
+            "fps": t.get("fps", ""),
+            "task_qc_status": t.get("status", ""),
+            "word_count": len(t.get("prompt", "").split()) if t.get("prompt") else 0,
+            "style": t.get("style", ""),
+            "qr_remarks": t.get("qr_remarks", ""),
+        })
+
+    df = pd.DataFrame(rows)
+    output = io.BytesIO()
+
+    if body.format == "xlsx":
+        df.to_excel(output, index=False, engine='openpyxl')
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        filename = f"export_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.xlsx"
+    else:
+        output.write(df.to_csv(index=False).encode())
+        media_type = "text/csv"
+        filename = f"export_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv"
+
+    output.seek(0)
+    await log_audit(user["_id"], user["email"], "EXPORT_GENERATED", f"Exported {len(rows)} records as {body.format}")
+    return StreamingResponse(output, media_type=media_type, headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+# ══════════════════════════════════════════════════════
+#  AUDIT LOGS
+# ══════════════════════════════════════════════════════
+
+@api_router.get("/audit-logs")
+async def get_audit_logs(limit: int = 50, user=Depends(admin_dep)):
+    logs = await db.audit_logs.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)
+    return logs
+
+
+# ══════════════════════════════════════════════════════
+#  GOOGLE DRIVE (Service Account)
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/drive/setup")
+async def setup_drive(body: ServiceAccountUpload, user=Depends(admin_dep)):
+    try:
+        await db.settings.update_one(
+            {"key": "google_drive_service_account"},
+            {"$set": {"key": "google_drive_service_account", "value": body.service_account_json, "updated_at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True
+        )
+        await log_audit(user["_id"], user["email"], "DRIVE_SETUP", "Google Drive service account configured")
+        return {"message": "Google Drive service account configured"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.get("/drive/status")
+async def drive_status(user=Depends(admin_dep)):
+    setting = await db.settings.find_one({"key": "google_drive_service_account"})
+    return {"configured": setting is not None}
+
+async def get_drive_service():
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    setting = await db.settings.find_one({"key": "google_drive_service_account"})
+    if not setting:
+        return None
+    creds = service_account.Credentials.from_service_account_info(
+        setting["value"],
+        scopes=["https://www.googleapis.com/auth/drive"]
+    )
+    return build('drive', 'v3', credentials=creds)
+
+@api_router.post("/tasks/{task_id}/upload-drive")
+async def upload_to_drive(task_id: str, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    service = await get_drive_service()
+    if not service:
+        raise HTTPException(status_code=400, detail="Google Drive not configured. Ask admin to set up service account.")
+    return {"message": "Drive upload not implemented yet - service account needs to be configured by admin", "drive_link": None}
+
+
+# ══════════════════════════════════════════════════════
+#  HEALTH & ROOT
+# ══════════════════════════════════════════════════════
+
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "AI Video Curation Platform API", "version": "1.0.0"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+@api_router.get("/health")
+async def health():
+    return {"status": "healthy"}
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
 
-# Include the router in the main app
+# ══════════════════════════════════════════════════════
+#  APP SETUP
+# ══════════════════════════════════════════════════════
+
 app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=["*"],
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+@app.on_event("startup")
+async def startup():
+    await db.users.create_index("email", unique=True)
+    await db.login_attempts.create_index("identifier")
+    await db.candidate_videos.create_index("video_id", unique=True)
+    await db.candidate_videos.create_index("status")
+    await db.tasks.create_index("id", unique=True)
+    await db.tasks.create_index("tasker_id")
+    await db.tasks.create_index("status")
+    await db.bypass_requests.create_index("id", unique=True)
+    await db.audit_logs.create_index("timestamp")
+    await seed_admin(db)
+    logger.info("Platform started, admin seeded, indexes created")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
