@@ -1,88 +1,34 @@
 """
 Background Cron Job: 24/7 Video Discovery for all categories.
-Runs continuously, cycling through all 38 categories.
-Applies content-specific search filters per category type.
+
+Pipeline (per category, per query):
+
+    query_variants()  -> ytsearch flat results
+                      -> dedupe vs seen_ids + DB
+                      -> text-risk reject (cheap)
+                      -> metadata enrichment via yt-dlp --dump-json (expensive)
+                      -> technical assessment (hard rules)
+                      -> insert into candidate_videos
+
+The heavy lifting (heuristics + assessment) lives in ``sourcing.py`` so the
+rules can be unit-tested and reused by the on-demand assignment flow.
 """
 import asyncio
 import json
 import logging
 from datetime import datetime, timezone
 
+from drive_utils import get_cookies_path
+from sourcing import (
+    assess_video,
+    is_text_risky,
+    query_variants,
+)
+
 logger = logging.getLogger(__name__)
 
-# Search modifiers per category type
-CATEGORY_SEARCH_MODIFIERS = {
-    "AV_SYNC_SOUND_EFFECTS": {
-        "modifiers": ["no music", "real sound", "natural audio", "foley"],
-        "exclude": ["-music", "-remix", "-song"],
-        "type": "natural"
-    },
-    "MULTI_SPEAKER_DIALOGUE": {
-        "modifiers": ["real conversation", "natural dialogue", "interview"],
-        "exclude": ["-music", "-song"],
-        "type": "natural"
-    },
-    "HIGH_MOTION_ACTION": {
-        "modifiers": ["raw footage", "no commentary", "no music"],
-        "exclude": ["-commentary", "-reaction", "-music"],
-        "type": "natural"
-    },
-    "PERSON_EMOTING": {
-        "modifiers": ["real reaction", "genuine emotion", "candid"],
-        "exclude": ["-music", "-song"],
-        "type": "natural"
-    },
-}
-
-# Sports subcategories that specifically need no commentary
-SPORTS_SUBCATEGORIES = [
-    "Sports Gameplay", "Combat Sports", "Racing & Speed", "Water Sports",
-    "Gymnastics & Acrobatics", "Track & Field", "Winter & Ice Sports",
-    "Racket & Individual Sports", "Team & Field Sports",
-    "Martial Arts & Fighting", "Extreme & Action Sports"
-]
-
-# Animated subcategories
-ANIMATED_SUBCATEGORIES = [
-    "Object & Character Speech"
-]
-
-
-def build_search_queries(category, subcategory, description):
-    """Build optimized search queries with content-type modifiers."""
-    sub_clean = subcategory.replace("&", "and")
-    desc_words = description.split()
-    short_desc = " ".join(desc_words[:5])
-    short_desc = short_desc.replace("—", " ").replace("–", " ").replace(",", "")
-
-    cat_config = CATEGORY_SEARCH_MODIFIERS.get(category, {})
-    modifiers = cat_config.get("modifiers", [])
-
-    # Special handling for sports: add "no commentary"
-    is_sports = subcategory in SPORTS_SUBCATEGORIES
-    # Special handling for animated
-    is_animated = subcategory in ANIMATED_SUBCATEGORIES
-
-    queries = []
-
-    if is_animated:
-        queries.append(f"{sub_clean} animation cartoon")
-        queries.append(f"{sub_clean} animated video")
-        queries.append(f"animated {short_desc}")
-    elif is_sports:
-        queries.append(f"{sub_clean} raw footage no commentary no music")
-        queries.append(f"{sub_clean} pure gameplay")
-        queries.append(f"{sub_clean} ambient sound only")
-        queries.append(f"{sub_clean} stadium atmosphere no commentary")
-    else:
-        queries.append(f"{sub_clean} {short_desc}")
-        queries.append(f"{sub_clean} natural sound no music")
-        queries.append(f"{sub_clean} real footage")
-
-    if modifiers:
-        queries.append(f"{sub_clean} {modifiers[0]}")
-
-    return queries[:4]
+# Per-cycle stats counters
+_REJECT_REASONS = ("text_risk", "tech_fail", "enrich_fail", "duplicate")
 
 
 class VideoCronJob:
@@ -96,9 +42,11 @@ class VideoCronJob:
             "current_category": None,
             "current_subcategory": None,
             "total_discovered": 0,
+            "total_rejected": 0,
+            "reject_breakdown": {r: 0 for r in _REJECT_REASONS},
             "cycle_count": 0,
             "errors": 0,
-            "status": "stopped"
+            "status": "stopped",
         }
 
     async def start(self):
@@ -124,6 +72,7 @@ class VideoCronJob:
     def get_stats(self):
         return self.stats
 
+    # ------------------------------------------------------------------ loop
     async def _run_loop(self):
         """Main loop: cycle through all categories continuously."""
         while self.running:
@@ -135,7 +84,10 @@ class VideoCronJob:
                     continue
 
                 self.stats["cycle_count"] += 1
-                logger.info(f"Starting discovery cycle #{self.stats['cycle_count']} for {len(categories)} categories")
+                logger.info(
+                    "Starting discovery cycle #%s for %s categories",
+                    self.stats["cycle_count"], len(categories),
+                )
 
                 for cat in categories:
                     if not self.running:
@@ -150,55 +102,129 @@ class VideoCronJob:
                     self.stats["last_run"] = datetime.now(timezone.utc).isoformat()
 
                     try:
-                        queries = build_search_queries(category, subcategory, description)
-                        discovered = 0
-
-                        for query in queries:
-                            if not self.running:
-                                break
-                            results = await self._yt_search(query, max_results=4)
-                            for vid in results:
-                                existing = await self.db.candidate_videos.find_one({"video_id": vid["video_id"]})
-                                if not existing:
-                                    vid["category"] = category
-                                    vid["subcategory"] = subcategory
-                                    vid["description"] = description
-                                    vid["status"] = "NEW"
-                                    vid["discovered_by"] = "cron"
-                                    vid["created_at"] = datetime.now(timezone.utc).isoformat()
-                                    try:
-                                        await self.db.candidate_videos.insert_one(vid)
-                                        discovered += 1
-                                    except Exception:
-                                        pass  # Duplicate key
-
-                            # Small delay between queries to avoid rate limits
-                            await asyncio.sleep(3)
-
+                        discovered = await self._discover_for(category, subcategory, description)
                         self.stats["total_discovered"] += discovered
-                        if discovered > 0:
-                            logger.info(f"Cron: Discovered {discovered} new videos for {category}/{subcategory}")
-
+                        if discovered:
+                            logger.info(
+                                "Cron: Discovered %s new videos for %s/%s",
+                                discovered, category, subcategory,
+                            )
                     except Exception as e:
                         self.stats["errors"] += 1
-                        logger.error(f"Cron error for {category}/{subcategory}: {e}")
+                        logger.error("Cron error for %s/%s: %s", category, subcategory, e)
 
                     # Delay between categories (2 minutes)
                     await asyncio.sleep(120)
 
-                # After full cycle, wait 5 minutes before next cycle
-                logger.info(f"Cycle #{self.stats['cycle_count']} complete. Total discovered: {self.stats['total_discovered']}")
+                logger.info(
+                    "Cycle #%s complete. Total discovered: %s | rejected: %s",
+                    self.stats["cycle_count"],
+                    self.stats["total_discovered"],
+                    self.stats["total_rejected"],
+                )
                 await asyncio.sleep(300)
 
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 self.stats["errors"] += 1
-                logger.error(f"Cron loop error: {e}")
+                logger.error("Cron loop error: %s", e)
                 await asyncio.sleep(60)
 
-    async def _yt_search(self, query, max_results=4):
-        """Search YouTube via yt-dlp."""
+    # ---------------------------------------------------------------- pipeline
+    async def _discover_for(self, category: str, subcategory: str, description: str) -> int:
+        """Run the full sourcing pipeline for one (cat, sub) pair."""
+        queries = query_variants(category, subcategory, description, limit=4)
+        seen_ids: set[str] = set()
+        discovered = 0
+
+        for query in queries:
+            if not self.running:
+                break
+
+            search_results = await self._yt_search(query, max_results=6)
+
+            # Stage 1: cheap text-risk reject + dedupe
+            survivors = []
+            for vid in search_results:
+                vid_id = vid.get("video_id")
+                if not vid_id or vid_id in seen_ids:
+                    continue
+                seen_ids.add(vid_id)
+
+                if await self.db.candidate_videos.find_one({"video_id": vid_id}, {"_id": 1}):
+                    self._bump_reject("duplicate")
+                    continue
+
+                risky, term = is_text_risky(
+                    vid.get("title", ""),
+                    vid.get("channel_name", ""),
+                    vid.get("description", ""),
+                )
+                if risky:
+                    self._bump_reject("text_risk")
+                    logger.debug("Rejected %s (text risk: %s)", vid_id, term)
+                    continue
+                survivors.append(vid)
+
+            # Cap enrichment per query — metadata fetch is the slow step.
+            survivors = survivors[:3]
+
+            # Stage 2: enrich with real metadata, then assess against hard rules.
+            for vid in survivors:
+                if not self.running:
+                    break
+                meta = await self._yt_metadata(vid["video_id"])
+                if not meta:
+                    self._bump_reject("enrich_fail")
+                    continue
+
+                passed, reason = assess_video(meta)
+                if not passed:
+                    self._bump_reject("tech_fail")
+                    logger.debug("Rejected %s (tech: %s)", vid["video_id"], reason)
+                    continue
+
+                # Build the final candidate doc using the real (post-enrichment) metadata
+                doc = {
+                    "video_id": vid["video_id"],
+                    "youtube_url": meta.get("webpage_url") or vid.get("youtube_url"),
+                    "title": meta.get("title") or vid.get("title", ""),
+                    "channel_name": meta.get("channel") or meta.get("uploader") or vid.get("channel_name", ""),
+                    "duration": int(meta.get("duration") or 0),
+                    "resolution": f"{int(meta.get('width') or 0)}x{int(meta.get('height') or 0)}",
+                    "fps": int(round(float(meta.get("fps") or 0))),
+                    "audio_sample_rate": int(meta.get("asr") or 0),
+                    "aspect_ratio": "16:9",
+                    "thumbnail_url": vid.get("thumbnail_url") or (meta.get("thumbnail") or ""),
+                    "category": category,
+                    "subcategory": subcategory,
+                    "description": description,
+                    "status": "NEW",
+                    "discovered_by": "cron",
+                    "search_query": query,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                try:
+                    await self.db.candidate_videos.insert_one(doc)
+                    discovered += 1
+                except Exception:
+                    # Duplicate key (race vs another cron tick)
+                    self._bump_reject("duplicate")
+
+            # Small delay between queries to avoid rate limits
+            await asyncio.sleep(3)
+
+        return discovered
+
+    def _bump_reject(self, reason: str) -> None:
+        self.stats["total_rejected"] += 1
+        if reason in self.stats["reject_breakdown"]:
+            self.stats["reject_breakdown"][reason] += 1
+
+    # ---------------------------------------------------------------- yt-dlp
+    async def _yt_search(self, query, max_results=6):
+        """Flat ytsearch — fast, returns titles + IDs only."""
         cmd = [
             "/root/.venv/bin/yt-dlp",
             f"ytsearch{max_results}:{query}",
@@ -206,44 +232,86 @@ class VideoCronJob:
             "--no-download",
             "--flat-playlist",
             "--no-warnings",
-            "--quiet"
+            "--quiet",
         ]
+        cookies = get_cookies_path()
+        if cookies:
+            cmd.extend(["--cookies", cookies])
+
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=45)
             results = []
-            for line in stdout.decode().strip().split('\n'):
-                if line.strip():
-                    try:
-                        data = json.loads(line)
-                        thumb = ""
-                        thumbnails = data.get("thumbnails", [])
-                        if thumbnails:
-                            thumb = thumbnails[-1].get("url", "")
-                        if not thumb and data.get("id"):
-                            thumb = f"https://i.ytimg.com/vi/{data['id']}/hqdefault.jpg"
-
-                        vid = {
-                            "video_id": data.get("id", ""),
-                            "youtube_url": data.get("url", data.get("webpage_url", f"https://www.youtube.com/watch?v={data.get('id', '')}")),
-                            "title": data.get("title", ""),
-                            "channel_name": data.get("channel", data.get("uploader", "")),
-                            "duration": data.get("duration", 0) or 0,
-                            "resolution": f"{data.get('width', 0) or 0}x{data.get('height', 0) or 0}",
-                            "fps": data.get("fps", 0) or 0,
-                            "audio_sample_rate": data.get("asr", 0) or 0,
-                            "aspect_ratio": data.get("aspect_ratio", "16:9"),
-                            "thumbnail_url": thumb,
-                        }
-                        if vid["video_id"]:
-                            results.append(vid)
-                    except json.JSONDecodeError:
-                        continue
+            for line in stdout.decode().strip().split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                vid_id = data.get("id", "")
+                if not vid_id:
+                    continue
+                thumb = ""
+                thumbnails = data.get("thumbnails") or []
+                if thumbnails:
+                    thumb = thumbnails[-1].get("url", "")
+                if not thumb:
+                    thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+                results.append({
+                    "video_id": vid_id,
+                    "youtube_url": data.get("url") or data.get("webpage_url") or f"https://www.youtube.com/watch?v={vid_id}",
+                    "title": data.get("title", ""),
+                    "channel_name": data.get("channel") or data.get("uploader") or "",
+                    "description": data.get("description", "") or "",
+                    "thumbnail_url": thumb,
+                })
             return results
         except asyncio.TimeoutError:
             return []
         except Exception as e:
-            logger.error(f"yt-dlp cron search error: {e}")
+            logger.error("yt-dlp cron search error: %s", e)
             return []
+
+    async def _yt_metadata(self, video_id: str) -> dict | None:
+        """Fetch full metadata for a single video (width/height/fps/asr/duration)."""
+        cmd = [
+            "/root/.venv/bin/yt-dlp",
+            f"https://www.youtube.com/watch?v={video_id}",
+            "--dump-json",
+            "--no-download",
+            "--no-warnings",
+            "--quiet",
+            "--skip-download",
+        ]
+        cookies = get_cookies_path()
+        if cookies:
+            cmd.extend(["--cookies", cookies])
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            out = stdout.decode().strip()
+            if not out:
+                logger.debug("yt-dlp metadata empty for %s: %s", video_id, stderr.decode()[:200])
+                return None
+            # Some queries return multiple JSON lines (playlist) — take first valid object.
+            for line in out.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+            return None
+        except asyncio.TimeoutError:
+            logger.debug("yt-dlp metadata timeout for %s", video_id)
+            return None
+        except Exception as e:
+            logger.error("yt-dlp metadata error for %s: %s", video_id, e)
+            return None

@@ -32,6 +32,17 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 - Retrim, reject task mid-flow, auto-next task after submit
 - Approved video record saved to approved_videos collection with full metadata
 
+## Sourcing Pipeline (Feb 2026)
+`/app/backend/sourcing.py` is the central heuristics + validation module. Per-query flow:
+
+1. **Query variants** (`query_variants`) — every search ends with `1080p` + universal negatives (`-shorts -trailer -teaser -promo -reaction -lyrics`) plus category-specific negatives (e.g. `-broadcast -official -highlights -commentary` for sports / high motion).
+2. **Text-risk reject** (`is_text_risky`) — regex scan over title/channel/description for `shorts|trailer|teaser|promo|pov|gopro|onboard|dashcam|broadcast|live|highlights|official|montage|compilation|top \d+|best of|tutorial|how to|lesson|music video|dance cover|full performance|lyrics|scene|movie|film|reaction|review`. Fast pre-filter before any metadata fetch.
+3. **Metadata enrichment** — for survivors, a second yt-dlp call (with cookies) returns real `width/height/fps/asr/duration/is_live/webpage_url`.
+4. **Technical assessment** (`assess_video`) — hard rules: resolution ∈ {1920x1080, 1280x720}; 16:9 aspect (±3 % tolerance); fps ∈ {24,25,30,50,60}; asr ∈ {44100,48000} when present; duration ∈ [30 s, 2 h]; reject `is_live` / `/shorts/` URLs.
+5. **Dedupe + insert** — `seen_ids` cache per cycle plus `candidate_videos.find_one` guard.
+
+Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
+
 ## Recent Fixes (Feb 2026)
 - **Video auto-restart bug**: `<video>` src no longer uses `Date.now()` on every render. Memoized via `useMemo` keyed to `task.id` + `trimmed_path`. Removed `autoPlay` so video starts only when tasker clicks play. Typing in Prompt/Topic/Style no longer restarts the clip.
 - **Submit redirect bug**: After submit, `autoNextTask` no longer navigates to `/` on errors or empty queue. It stays on the workspace and either loads the next task or shows a friendly inline message.
