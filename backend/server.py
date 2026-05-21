@@ -36,7 +36,7 @@ from models import (
     ExportRequest, ServiceAccountUpload
 )
 from cron_job import VideoCronJob
-from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive
+from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, check_cookies_health, COOKIES_PATH
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
@@ -1246,7 +1246,61 @@ async def setup_drive(body: ServiceAccountUpload, user=Depends(admin_dep)):
 @api_router.get("/drive/status")
 async def drive_status(user=Depends(admin_dep)):
     setting = await db.settings.find_one({"key": "google_drive_service_account"})
-    return {"configured": setting is not None}
+    cookies_health = await check_cookies_health()
+    return {
+        "drive_configured": setting is not None,
+        "cookies": cookies_health
+    }
+
+
+# ══════════════════════════════════════════════════════
+#  YOUTUBE COOKIES MANAGEMENT
+# ══════════════════════════════════════════════════════
+
+@api_router.post("/cookies/upload")
+async def upload_cookies(request: Request, user=Depends(admin_dep)):
+    """Upload cookies.txt content for YouTube downloads."""
+    body = await request.json()
+    content = body.get("content", "")
+    if not content or len(content) < 50:
+        raise HTTPException(status_code=400, detail="Invalid cookies content. Must be Netscape format cookies.txt")
+
+    # Validate format
+    lines = content.strip().split('\n')
+    if not any(line.startswith('#') or '.youtube.com' in line for line in lines[:10]):
+        raise HTTPException(status_code=400, detail="Invalid format. Must be Netscape HTTP Cookie format with YouTube cookies.")
+
+    # Save to file
+    with open(COOKIES_PATH, 'w') as f:
+        f.write(content)
+
+    # Store backup in DB
+    await db.settings.update_one(
+        {"key": "youtube_cookies"},
+        {"$set": {"key": "youtube_cookies", "content": content, "updated_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True
+    )
+
+    await log_audit(user["_id"], user["email"], "COOKIES_UPLOADED", "YouTube cookies.txt uploaded")
+
+    # Quick health check
+    health = await check_cookies_health()
+    return {"message": "Cookies uploaded", "health": health}
+
+@api_router.get("/cookies/status")
+async def cookies_status(user=Depends(admin_dep)):
+    """Check if cookies are configured and healthy."""
+    health = await check_cookies_health()
+    return health
+
+@api_router.delete("/cookies")
+async def delete_cookies(user=Depends(admin_dep)):
+    """Remove cookies."""
+    if os.path.exists(COOKIES_PATH):
+        os.remove(COOKIES_PATH)
+    await db.settings.delete_one({"key": "youtube_cookies"})
+    await log_audit(user["_id"], user["email"], "COOKIES_DELETED", "YouTube cookies removed")
+    return {"message": "Cookies removed"}
 
 async def get_drive_service():
     from google.oauth2 import service_account
@@ -1339,6 +1393,7 @@ async def startup():
     await seed_admin(db)
     await seed_categories(db)
     await seed_service_account(db)
+    await restore_cookies(db)
     # Auto-start cron job
     await cron_job.start()
     logger.info("Platform started, admin seeded, categories loaded, cron job started")
@@ -1424,3 +1479,14 @@ async def seed_service_account(database):
         upsert=True
     )
     logger.info("Google Drive service account seeded")
+
+
+async def restore_cookies(database):
+    """Restore cookies.txt from DB on startup (in case server restarted)."""
+    cookies_doc = await database.settings.find_one({"key": "youtube_cookies"})
+    if cookies_doc and cookies_doc.get("content"):
+        with open(COOKIES_PATH, 'w') as f:
+            f.write(cookies_doc["content"])
+        logger.info("YouTube cookies restored from DB")
+    else:
+        logger.info("No YouTube cookies configured")

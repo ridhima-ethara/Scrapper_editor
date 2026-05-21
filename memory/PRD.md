@@ -1,31 +1,33 @@
 # PRD - AI Video Curation Platform
 
 ## Architecture
-React + FastAPI + MongoDB + yt-dlp + FFmpeg + Google Drive (SA) + language_tool_python
+React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive + language_tool_python
 
-## Key Flow (Updated)
-1. **Approve** → Move to TRIM step (no download)
-2. **Trim** → yt-dlp --download-sections downloads ONLY the trimmed clip to cache → shows local video player (not YouTube embed)
-3. **Metadata/Prompt** → Fill metadata + prompt (5-180 words) → Run linter
-4. **Submit** → Upload cached clip to Drive → Save Drive link + full metadata to MongoDB → Auto-next task
+## Download Pipeline
+1. **Cookies-first strategy**: Uses YouTube cookies.txt for authenticated downloads (bypasses 403 errors)
+2. **Quality**: `bestvideo[height<=1080]+bestaudio` → FFmpeg merge → 1080p MP4 with original audio
+3. **Fallback**: Chrome impersonation + EJS solver if cookies not available
+4. **Trim**: FFmpeg extracts trimmed section from full video (reliable, no HLS issues)
+5. **Upload**: Shared Drive "T2AV Video links" (ID: 0AO00gp5CeLMPUk9PVA)
 
-## Drive Status
-- Service account: service-account@example-project.iam.gserviceaccount.com
-- Shared folder: 173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf
-- **KNOWN ISSUE**: Service accounts have 0 storage quota - cannot upload to personal "My Drive" folders. Fix: Create a **Shared Drive** (Team Drive) instead of using a personal folder, OR set up domain-wide delegation.
+## Flow
+1. Approve → move to TRIM step (no download)
+2. Trim → download full video → FFmpeg cut → cache locally → show local video player
+3. Metadata/Prompt → fill fields, 5-180 words, run linter
+4. Submit → upload cached clip to Shared Drive → save Drive link + metadata to MongoDB → auto-next task
 
-## Implemented Features
-- JWT auth + RBAC (@ethara.ai), admin seeding, password reset
-- 38 pre-seeded categories, 24/7 cron job, clickable dashboards
-- Dual-handle timeline slider with zoom for long videos
-- Bidirectional sync: slider ↔ number inputs
-- yt-dlp --download-sections for partial downloads
-- Local video cache + serve via /api/tasks/{id}/video
-- 5-180 word prompt limit, relevance validation, grammar check
-- QR review, bypass queue, audit logs, export
+## Admin Settings (/settings)
+- Google Drive status (Shared Drive connection)
+- YouTube Cookies upload (cookies.txt) with step-by-step instructions
+- Cookie health check (tests if cookies still valid)
+- Download configuration info (quality, format, strategy)
 
-## Backlog
-- [ ] Fix Drive: Switch to Shared Drive or domain-wide delegation
-- [ ] Auto-save (30s)
-- [ ] Task lock timeout (30-min)
-- [ ] Mobile responsive
+## All Features
+- JWT auth + RBAC (@ethara.ai), admin seeding, password reset, brute force protection
+- 38 pre-seeded categories, 24/7 cron job, clickable dashboards with detail modals
+- Dual-handle timeline slider with zoom, bidirectional sync with inputs
+- 5-180 word prompt limit, relevance validation, grammar check (language_tool_python)
+- QR review (approve/reject prompt/reject video), bypass queue, audit logs
+- Export (CSV/Excel) integrated in Submissions, tasker performance analytics
+- Retrim, reject task mid-flow, auto-next task after submit
+- Approved video record saved to approved_videos collection with full metadata

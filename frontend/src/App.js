@@ -19,6 +19,7 @@ import MyTasks from "@/pages/MyTasks";
 import QRDashboard from "@/pages/QRDashboard";
 import QRReviewQueue from "@/pages/QRReviewQueue";
 import BypassQueue from "@/pages/BypassQueue";
+import SettingsPage from "@/pages/SettingsPage";
 
 function ProtectedRoute({ children, allowedRoles }) {
   const { user, loading } = useAuth();
@@ -55,6 +56,7 @@ function App() {
           <Route path="/discovery" element={<ProtectedRoute allowedRoles={["admin"]}><VideoDiscovery /></ProtectedRoute>} />
           <Route path="/submissions" element={<ProtectedRoute allowedRoles={["admin"]}><Submissions /></ProtectedRoute>} />
           <Route path="/audit" element={<ProtectedRoute allowedRoles={["admin"]}><AuditLogs /></ProtectedRoute>} />
+          <Route path="/settings" element={<ProtectedRoute allowedRoles={["admin"]}><SettingsPage /></ProtectedRoute>} />
 
           {/* Tasker routes */}
           <Route path="/workspace" element={<ProtectedRoute allowedRoles={["admin", "tasker"]}><TaskerWorkspace /></ProtectedRoute>} />

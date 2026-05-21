@@ -1,4 +1,4 @@
-"""Google Drive upload + Video download utilities."""
+"""Google Drive upload + Video download utilities with YouTube cookies support."""
 import asyncio
 import logging
 import os
@@ -8,15 +8,23 @@ logger = logging.getLogger(__name__)
 
 DOWNLOADS_DIR = "/app/backend/downloads"
 TRIMMED_DIR = "/app/backend/trimmed"
+COOKIES_PATH = "/app/backend/cookies.txt"
 SHARED_DRIVE_ID = "0AO00gp5CeLMPUk9PVA"  # T2AV Video links
 
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 os.makedirs(TRIMMED_DIR, exist_ok=True)
 
 
+def get_cookies_path():
+    """Return cookies file path if it exists and has content."""
+    if os.path.exists(COOKIES_PATH) and os.path.getsize(COOKIES_PATH) > 50:
+        return COOKIES_PATH
+    return None
+
+
 async def download_video(video_id, youtube_url):
-    """Download video via yt-dlp with multiple fallback strategies.
-    Returns local file path or None."""
+    """Download video with cookies + 1080p audio+video merge.
+    Uses bestvideo+bestaudio for full quality with audio."""
     # Check cache first
     cached = glob.glob(os.path.join(DOWNLOADS_DIR, f"{video_id}.*"))
     cached = [f for f in cached if os.path.getsize(f) > 10000]
@@ -27,25 +35,49 @@ async def download_video(video_id, youtube_url):
     env = os.environ.copy()
     env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
     outtmpl = os.path.join(DOWNLOADS_DIR, f"{video_id}.%(ext)s")
+    cookies = get_cookies_path()
 
-    # Strategy 1: Chrome impersonation + EJS solver (best success rate)
-    strategies = [
-        {
-            "name": "chrome+ejs",
-            "args": ["--impersonate", "chrome", "--remote-components", "ejs:github",
-                     "-f", "best[height<=720]/best"]
-        },
-        {
-            "name": "chrome+ejs+360p",
-            "args": ["--impersonate", "chrome", "--remote-components", "ejs:github",
-                     "-f", "best[height<=360]/best"]
-        },
-        {
-            "name": "no-impersonate",
-            "args": ["-f", "best[height<=480]/best",
-                     "--extractor-args", "youtube:player_client=web_creator,mweb"]
-        },
-    ]
+    # Build download strategies - cookies first (most reliable), then fallbacks
+    strategies = []
+
+    if cookies:
+        # Strategy 1: Cookies + 1080p bestvideo+bestaudio (BEST quality)
+        strategies.append({
+            "name": "cookies+1080p",
+            "args": [
+                "--cookies", cookies,
+                "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                "--merge-output-format", "mp4",
+            ]
+        })
+        # Strategy 2: Cookies + 720p fallback
+        strategies.append({
+            "name": "cookies+720p",
+            "args": [
+                "--cookies", cookies,
+                "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                "--merge-output-format", "mp4",
+            ]
+        })
+        # Strategy 3: Cookies + any format
+        strategies.append({
+            "name": "cookies+any",
+            "args": [
+                "--cookies", cookies,
+                "-f", "best",
+            ]
+        })
+
+    # Strategy 4: Chrome impersonation + EJS (no cookies fallback)
+    strategies.append({
+        "name": "impersonate+ejs",
+        "args": [
+            "--impersonate", "chrome",
+            "--remote-components", "ejs:github",
+            "-f", "bestvideo[height<=1080]+bestaudio/best[height<=720]/best",
+            "--merge-output-format", "mp4",
+        ]
+    })
 
     for strat in strategies:
         cmd = [
@@ -60,31 +92,63 @@ async def download_video(video_id, youtube_url):
             youtube_url
         ]
         try:
-            logger.info(f"Downloading {video_id} with strategy: {strat['name']}")
+            logger.info(f"Downloading {video_id} [{strat['name']}]")
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=240)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
 
-            # Check if file was created
+            # Check for downloaded file
             found = glob.glob(os.path.join(DOWNLOADS_DIR, f"{video_id}.*"))
             found = [f for f in found if os.path.getsize(f) > 10000]
             if found:
-                logger.info(f"Download OK ({strat['name']}): {found[0]} ({os.path.getsize(found[0])} bytes)")
+                size_mb = os.path.getsize(found[0]) / (1024 * 1024)
+                logger.info(f"Download OK [{strat['name']}]: {found[0]} ({size_mb:.1f} MB)")
                 return found[0]
 
-            logger.warning(f"Strategy {strat['name']} produced no file: {stderr.decode()[:200]}")
+            logger.warning(f"[{strat['name']}] No file produced: {stderr.decode()[:200]}")
         except asyncio.TimeoutError:
-            logger.warning(f"Strategy {strat['name']} timed out")
+            logger.warning(f"[{strat['name']}] Timed out")
         except Exception as e:
-            logger.warning(f"Strategy {strat['name']} error: {e}")
+            logger.warning(f"[{strat['name']}] Error: {e}")
 
     logger.error(f"All download strategies failed for {video_id}")
     return None
 
 
+async def check_cookies_health():
+    """Test if cookies work by trying to extract info for a known video."""
+    cookies = get_cookies_path()
+    if not cookies:
+        return {"status": "not_configured", "message": "No cookies.txt uploaded"}
+
+    env = os.environ.copy()
+    env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
+
+    cmd = [
+        "/root/.venv/bin/yt-dlp",
+        "--cookies", cookies,
+        "--dump-json",
+        "--no-download",
+        "--no-playlist",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        if proc.returncode == 0 and stdout:
+            return {"status": "healthy", "message": "Cookies are working"}
+        return {"status": "expired", "message": "Cookies may be expired. Please re-upload."}
+    except asyncio.TimeoutError:
+        return {"status": "timeout", "message": "Cookie check timed out"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)[:200]}
+
+
 async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end):
-    """Trim video using FFmpeg. Returns trimmed file path."""
+    """Trim video using FFmpeg. Returns trimmed MP4 file path with audio+video."""
     output_path = os.path.join(TRIMMED_DIR, f"{task_id}_{video_id}.mp4")
     duration = trim_end - trim_start
 
@@ -129,7 +193,6 @@ async def upload_to_drive(db, file_path, filename, folder_name=None):
         )
         service = build('drive', 'v3', credentials=creds)
 
-        # Upload to Shared Drive root
         file_metadata = {
             'name': filename,
             'parents': [SHARED_DRIVE_ID]

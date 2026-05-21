@@ -4,7 +4,7 @@ import { NavLink, useNavigate, useLocation } from "react-router-dom";
 import {
   ChartBar, Users, VideoCamera, ListChecks,
   ClockCounterClockwise, SignOut, ShieldCheck, Gauge,
-  FilmStrip, Queue, Binoculars
+  FilmStrip, Queue, Binoculars, GearSix
 } from "@phosphor-icons/react";
 
 const adminLinks = [
@@ -14,6 +14,7 @@ const adminLinks = [
   { to: "/submissions", icon: ListChecks, label: "Submissions" },
   { to: "/analytics", icon: ChartBar, label: "Analytics" },
   { to: "/audit", icon: ClockCounterClockwise, label: "Audit Logs" },
+  { to: "/settings", icon: GearSix, label: "Settings" },
 ];
 const taskerLinks = [
   { to: "/", icon: Gauge, label: "Dashboard" },
