@@ -923,32 +923,71 @@ async def auto_next_task(body: TaskAssignRequest, user=Depends(tasker_dep)):
     return {"task": task_doc, "message": "Next task assigned"}
 
 # Relevance validation for task submission
+_STEM_SUFFIXES = ("ations", "ation", "ings", "ies", "ied", "ing", "ers", "ions", "ion", "ed", "es", "s")
+
+
+def _tokenize_for_relevance(text: str) -> set[str]:
+    """Lowercase, strip punctuation, drop short noise tokens."""
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
+    return {t for t in cleaned.split() if len(t) >= 4}
+
+
+def _stem(token: str) -> str:
+    """Lightweight English stemmer — strips common plural / tense suffixes.
+
+    Long enough to differentiate words but tolerant of impacts/impact,
+    collisions/collide, crashing/crashed/crash, etc.
+    """
+    for suf in _STEM_SUFFIXES:
+        if token.endswith(suf) and len(token) - len(suf) >= 4:
+            return token[:-len(suf)]
+    return token
+
+
+def _stem_prefix(token: str, n: int = 4) -> str:
+    """First N chars of the stem — used as a fuzzy match key.
+
+    e.g. impact / impacts / impacting → 'impa'
+         collide / colliding / collisions → 'coll'
+    """
+    return _stem(token)[:n]
+
+
 @api_router.post("/tasks/{task_id}/validate-relevance")
 async def validate_relevance(task_id: str, user=Depends(tasker_dep)):
-    """Check video/prompt relevance to category before submission."""
+    """Check video/prompt relevance to category before submission.
+
+    Uses prefix-stem matching so plurals, tenses, and punctuation don't
+    falsely reject valid prompts (e.g. 'collide' against 'collisions').
+    """
     task = await db.tasks.find_one({"id": task_id})
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
     issues = []
-    prompt = task.get("prompt", "").lower()
-    topic = task.get("topic", "").lower()
-    category = task.get("category", "").lower()
-    subcategory = task.get("subcategory", "").lower()
-    description = task.get("description", "").lower()
 
-    # Check prompt has some relation to category/subcategory keywords
-    sub_words = set(subcategory.replace("&", "").replace("-", " ").split())
-    desc_words = set(description.replace(",", "").replace("—", " ").replace("–", " ").split())
-    key_words = sub_words | {w for w in desc_words if len(w) > 3}
-    prompt_words = set(prompt.split())
-    overlap = key_words & prompt_words
-    if len(overlap) < 1 and len(key_words) > 0:
-        issues.append({"type": "RELEVANCE", "message": f"Prompt may not be relevant to '{subcategory}'. Consider mentioning key terms."})
+    prompt = task.get("prompt", "")
+    topic = task.get("topic", "")
+    subcategory = task.get("subcategory", "")
+    description = task.get("description", "")
 
-    # Check topic relevance
-    if topic and not any(w in topic for w in sub_words if len(w) > 3):
-        issues.append({"type": "RELEVANCE", "message": f"Topic may not match subcategory '{subcategory}'."})
+    # Build the keyword pool from subcategory + description, then reduce to stem-prefixes.
+    sub_tokens = _tokenize_for_relevance(subcategory.replace("&", " "))
+    desc_tokens = _tokenize_for_relevance(description)
+    keyword_prefixes = {_stem_prefix(t) for t in (sub_tokens | desc_tokens)}
+
+    # Match against the combined prompt + topic surface — either one can carry the signal.
+    surface_tokens = _tokenize_for_relevance(f"{prompt} {topic}")
+    surface_prefixes = {_stem_prefix(t) for t in surface_tokens}
+
+    if keyword_prefixes and not (keyword_prefixes & surface_prefixes):
+        issues.append({
+            "type": "RELEVANCE",
+            "message": (
+                f"Prompt/topic doesn't appear to reference '{subcategory}'. "
+                f"Try mentioning one of: {', '.join(sorted(sub_tokens)) or subcategory}."
+            ),
+        })
 
     # Check for duplicate video usage
     dup = await db.tasks.count_documents({"video_id": task.get("video_id"), "status": "APPROVED", "id": {"$ne": task_id}})
