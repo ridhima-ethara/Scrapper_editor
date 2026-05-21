@@ -104,6 +104,10 @@ export default function TaskerWorkspace() {
   const wordCount = prompt.trim().split(/\s+/).filter(Boolean).length;
   const overLimit = wordCount > MAX_WORDS;
   const underLimit = wordCount < MIN_WORDS && wordCount > 0;
+  // QC freshness: a prompt that doesn't match the snapshot stored on the
+  // last linter run means QC must run again before submit.
+  const qcSnapshot = linterResult?.prompt_snapshot ?? null;
+  const qcStale = !!linterResult && qcSnapshot !== null && qcSnapshot !== prompt;
 
   const loadTask = useCallback(async (id) => {
     try {
@@ -196,7 +200,8 @@ export default function TaskerWorkspace() {
     setLoading(true); setError("");
     try {
       await api.post(`/tasks/${task.id}/trim`, { trim_start: trimStart, trim_end: trimEnd });
-      setSuccess("Trim saved! Uploading to Drive...");
+      // The clip is cached locally — Drive upload only happens on final submit.
+      setSuccess("Trim saved. Preparing the cached clip...");
       loadTask(task.id);
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
     finally { setLoading(false); }
@@ -342,7 +347,7 @@ export default function TaskerWorkspace() {
   if (!task) return <DashboardLayout title="Workspace"><div className="flex items-center justify-center h-64 text-slate-400"><Spinner size={20} className="animate-spin mr-2" /> Loading task...</div></DashboardLayout>;
 
   const step = task.step || "REVIEW";
-  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.download_status === "completed";
+  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.download_status === "completed" && !qcStale;
   const trimmedDuration = trimEnd - trimStart;
 
   return (
@@ -610,8 +615,13 @@ export default function TaskerWorkspace() {
                   </div>
                   <textarea data-testid="prompt-editor" value={prompt} onChange={e => setPrompt(e.target.value)} rows={5}
                     placeholder="Write a detailed prompt describing the video clip..."
-                    className={`w-full bg-[#080808] border rounded-lg text-sm font-mono text-white p-3 focus:outline-none focus:ring-1 resize-none ${overLimit ? "border-red-500/50 focus:ring-red-500" : "border-[#1A2222] focus:ring-teal-500"}`} />
+                    className={`w-full bg-[#080808] border rounded-lg text-sm font-mono text-white p-3 focus:outline-none focus:ring-1 resize-none ${overLimit ? "border-red-500/50 focus:ring-red-500" : qcStale ? "border-amber-500/50 focus:ring-amber-500" : "border-[#1A2222] focus:ring-teal-500"}`} />
                   {overLimit && <p className="text-xs text-red-400 mt-1">Exceeds {MAX_WORDS} word limit.</p>}
+                  {qcStale && !overLimit && (
+                    <p data-testid="qc-stale-warning" className="text-xs text-amber-400 mt-1 flex items-center gap-1">
+                      <Warning size={10} weight="fill" /> Prompt edited — run Prompt QC again before submitting.
+                    </p>
+                  )}
                   {underLimit && <p className="text-xs text-amber-400 mt-1">Minimum {MIN_WORDS} words required.</p>}
                 </div>
 

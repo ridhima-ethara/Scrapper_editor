@@ -43,6 +43,12 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Recent Fixes (Feb 2026)
+- **Prompt-edit invalidates QC**: the linter now stores a `prompt_snapshot`. Saving metadata with a different prompt wipes `linter_result`; the `/submit` endpoint additionally guards against stale snapshots and rejects with a clear message. UI shows an amber "Prompt edited — run Prompt QC again" warning and disables the submit button.
+- **Misleading trim copy**: "Trim saved! Uploading to Drive..." replaced with "Trim saved. Preparing the cached clip..." — Drive upload only happens on final submit (already correct further down the flow).
+- **QR Dashboard parity**: now uses the same clickable `StatCard`+`DetailModal` pattern as Admin/Tasker. Pending Reviews / Bypass / Active Taskers / Approved (You) are all clickable; recent submissions table rows navigate straight into the review queue. Added a top-performing-taskers leaderboard.
+- **Login page redesign**: split-pane layout — branded marketing copy on the left, glassmorphism auth card on the right. Animated colour orbs + subtle grid mask replace the old static photo. Pill role tabs, depth via backdrop-blur, and a 1080p/48 kHz/8–15 s stats strip reinforce the platform's spec.
+
 ## Multi-Role + QR UX (Feb 2026)
 - Users now carry a `roles: [...]` array (allowed roles) AND a `role` (currently-active role driving the dashboard view). `seed_admin`, `register`, and a startup `backfill_user_roles()` migration keep `roles` in sync.
 - **Admin UI** (`UserManagement.js`): the single-role `<select>` is replaced with a checkbox popover (`RoleMultiSelect`) — admins can grant any combination of `admin/tasker/qr/pending`. Endpoint `PUT /api/admin/users/{id}/role` accepts either `{role: "x"}` (legacy) or `{roles: [...]}` (new).

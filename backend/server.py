@@ -740,7 +740,9 @@ async def save_metadata(task_id: str, body: MetadataForm, user=Depends(tasker_de
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    await db.tasks.update_one({"id": task_id}, {"$set": {
+    # If the prompt changed since QC was last run, invalidate the cached
+    # linter result so the tasker is forced through QC again.
+    update_set = {
         "topic": body.topic,
         "prompt": body.prompt,
         "resolution": body.resolution,
@@ -750,9 +752,17 @@ async def save_metadata(task_id: str, body: MetadataForm, user=Depends(tasker_de
         "duration_seconds": task.get("trimmed_duration", 0),
         "step": "PROMPT_QC",
         "updated_at": datetime.now(timezone.utc).isoformat()
-    }})
+    }
+
+    # If the saved prompt differs from the snapshot that was last QC'd, clear
+    # the cached linter_result so the tasker must run QC again before submit.
+    prev_linter = task.get("linter_result") or {}
+    if prev_linter.get("prompt_snapshot") not in (None, body.prompt):
+        update_set["linter_result"] = None
+
+    await db.tasks.update_one({"id": task_id}, {"$set": update_set})
     await log_audit(user["_id"], user["email"], "METADATA_SAVED", f"Task {task_id} metadata saved")
-    return {"message": "Metadata saved"}
+    return {"message": "Metadata saved", "linter_invalidated": update_set.get("linter_result") is None and bool(prev_linter)}
 
 # Step 4: Prompt Linter Check
 @api_router.post("/tasks/{task_id}/lint")
@@ -787,7 +797,15 @@ async def lint_prompt(task_id: str, body: PromptSubmit, user=Depends(tasker_dep)
             )
 
     passed = len(errors) == 0
-    linter_result = {"passed": passed, "errors": errors}
+    # Snapshot the prompt that was just checked. On submit we'll compare
+    # this against the task's current prompt; any mismatch forces a re-run
+    # of QC so taskers can't sneak edits through after passing the gate.
+    linter_result = {
+        "passed": passed,
+        "errors": errors,
+        "prompt_snapshot": body.prompt,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
 
     await db.tasks.update_one({"id": task_id}, {"$set": {
         "prompt": body.prompt,
@@ -869,6 +887,14 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
     bypass_status = task.get("bypass_status")
     if not linter or (not linter.get("passed") and bypass_status != "APPROVED"):
         raise HTTPException(status_code=400, detail="Cannot submit: linter checks must pass or bypass must be approved")
+
+    # Stale-QC guard: if the prompt changed after the last QC run, force a re-check.
+    snapshot = linter.get("prompt_snapshot")
+    if snapshot is not None and snapshot != task.get("prompt", ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Prompt was edited after the last QC run. Please run Prompt QC again before submitting.",
+        )
 
     if not task.get("prompt") or not task.get("topic"):
         raise HTTPException(status_code=400, detail="Cannot submit: prompt and topic are required")

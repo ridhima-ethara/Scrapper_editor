@@ -57,6 +57,15 @@ a, button, input, select, textarea { transition: all 0.2s cubic-bezier(0.4, 0, 0
 }
 .pulse-dot { animation: pulse-dot 2s ease-in-out infinite; }
 
+/* Background orbs (login + marketing surfaces) */
+@keyframes orb-drift {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  33%      { transform: translate3d(40px, -28px, 0) scale(1.08); }
+  66%      { transform: translate3d(-32px, 24px, 0) scale(0.95); }
+}
+.orb-float      { animation: orb-drift 18s ease-in-out infinite; will-change: transform; }
+.orb-float-slow { animation: orb-drift 28s ease-in-out infinite reverse; will-change: transform; }
+
 /* Range slider styling */
 input[type="range"] {
   -webkit-appearance: none;
