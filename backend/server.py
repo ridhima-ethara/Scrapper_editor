@@ -36,7 +36,7 @@ from models import (
     ExportRequest, ServiceAccountUpload
 )
 from cron_job import VideoCronJob
-from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, check_cookies_health, COOKIES_PATH, probe_audio_sample_rate
+from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, upload_metadata_json, check_cookies_health, COOKIES_PATH, probe_audio_sample_rate
 from grammar import check_text as grammar_check_text, summarize as grammar_summarize, close_client as grammar_close_client
 
 # MongoDB connection
@@ -1030,7 +1030,67 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
         update_fields["drive_file_id"] = drive_file_id
 
     await db.tasks.update_one({"id": task_id}, {"$set": update_fields})
-    await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted. Drive: {drive_link or 'upload failed'}")
+
+    # Save a JSON metadata snapshot to the "T2AV Meta Data" folder so we
+    # always have a per-submission backup of every input field, identified by
+    # the candidate's name + task id.  Failure here doesn't block submission.
+    candidate_name = task.get("tasker_name") or user.get("name") or ""
+    candidate_email = task.get("tasker_email") or user["email"]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate_name or candidate_email.split("@")[0]) or "tasker"
+    metadata_filename = f"{safe_name}__{task_id}.json"
+    metadata_payload = {
+        "task_id": task_id,
+        "candidate": {
+            "name": candidate_name,
+            "email": candidate_email,
+            "user_id": str(user["_id"]),
+        },
+        "video": {
+            "video_id": video_id,
+            "youtube_url": task.get("youtube_url", ""),
+            "title": task.get("title", ""),
+            "channel_name": task.get("channel_name", ""),
+            "resolution": task.get("resolution", ""),
+            "fps": task.get("fps", 0),
+            "audio_sample_rate": task.get("audio_sample_rate", 0),
+            "duration_seconds": task.get("trimmed_duration", 0),
+            "trim_start": task.get("trim_start"),
+            "trim_end": task.get("trim_end"),
+        },
+        "categorisation": {
+            "category": task.get("category", ""),
+            "subcategory": task.get("subcategory", ""),
+            "description": task.get("description", ""),
+        },
+        "inputs": {
+            "topic": task.get("topic", ""),
+            "prompt": task.get("prompt", ""),
+            "style": task.get("style", ""),
+            "word_count": word_count,
+        },
+        "qc": {
+            "linter_passed": bool(linter and linter.get("passed")),
+            "bypass_status": bypass_status,
+            "prompt_snapshot": (linter or {}).get("prompt_snapshot"),
+            "checked_at": (linter or {}).get("checked_at"),
+        },
+        "storage": {
+            "drive_video_link": drive_link,
+            "drive_video_file_id": drive_file_id,
+        },
+        "timestamps": {
+            "submitted_at": update_fields["submitted_at"],
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+        },
+    }
+    metadata_file_id, metadata_link = await upload_metadata_json(db, metadata_payload, metadata_filename)
+    if metadata_link:
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "metadata_drive_link": metadata_link,
+            "metadata_drive_file_id": metadata_file_id,
+        }})
+
+    await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted. Drive: {drive_link or 'upload failed'} | metadata: {metadata_link or 'upload failed'}")
     # Notify every QR reviewer that a fresh submission is in the queue.
     await notify_role(
         "qr",

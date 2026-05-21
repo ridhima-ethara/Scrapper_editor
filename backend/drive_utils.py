@@ -1,5 +1,7 @@
 """Google Drive upload + Video download utilities with YouTube cookies support."""
 import asyncio
+import io
+import json
 import logging
 import os
 import glob
@@ -9,7 +11,8 @@ logger = logging.getLogger(__name__)
 DOWNLOADS_DIR = "/app/backend/downloads"
 TRIMMED_DIR = "/app/backend/trimmed"
 COOKIES_PATH = "/app/backend/cookies.txt"
-SHARED_DRIVE_ID = "0AO00gp5CeLMPUk9PVA"  # T2AV Video links
+SHARED_DRIVE_ID = "0AO00gp5CeLMPUk9PVA"   # T2AV Video links (Shared Drive root)
+METADATA_FOLDER_NAME = "T2AV Meta Data"   # sibling subfolder created on demand
 
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 os.makedirs(TRIMMED_DIR, exist_ok=True)
@@ -212,10 +215,109 @@ async def probe_audio_sample_rate(file_path: str) -> int:
         return 0
 
 
-async def upload_to_drive(db, file_path, filename, folder_name=None):
-    """Upload file to Shared Drive 'T2AV Video links'. Returns (file_id, drive_link)."""
+def _build_drive_service(setting_value):
+    """Return an authenticated Drive v3 service from a service-account JSON dict."""
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
+    creds = service_account.Credentials.from_service_account_info(
+        setting_value, scopes=["https://www.googleapis.com/auth/drive"],
+    )
+    return build("drive", "v3", credentials=creds)
+
+
+def _make_public(service, file_id):
+    """Set the file's sharing to 'Anyone with the link → Reader'.
+
+    Idempotent: ignores the AlreadyExists / duplicate-permission errors that
+    Drive returns when the permission has been applied previously.
+    """
+    try:
+        service.permissions().create(
+            fileId=file_id,
+            body={"type": "anyone", "role": "reader"},
+            supportsAllDrives=True,
+            sendNotificationEmail=False,
+            fields="id",
+        ).execute()
+    except Exception as e:
+        # Already-public files raise a 400 — treat as success.
+        msg = str(e)
+        if "already" in msg.lower() or "duplicate" in msg.lower():
+            return
+        logger.warning(f"Could not set public permission on {file_id}: {msg[:200]}")
+
+
+async def _resolve_metadata_folder(db, service):
+    """Return (and cache) the Drive folder ID for ``T2AV Meta Data``.
+
+    Lookup order:
+      1. ``settings.metadata_drive_folder_id`` (cached result of a prior run)
+      2. Search the Shared Drive for a folder by that name and persist the ID
+      3. Create the folder under the Shared Drive root and persist the ID
+    """
+    setting = await db.settings.find_one({"key": "metadata_drive_folder_id"})
+    if setting and setting.get("value"):
+        return setting["value"]
+
+    # 2. Try to find existing folder
+    q = (
+        f"name = '{METADATA_FOLDER_NAME}' and "
+        f"mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    try:
+        results = service.files().list(
+            q=q,
+            corpora="drive",
+            driveId=SHARED_DRIVE_ID,
+            includeItemsFromAllDrives=True,
+            supportsAllDrives=True,
+            fields="files(id, name)",
+        ).execute()
+        files = results.get("files", [])
+        if files:
+            folder_id = files[0]["id"]
+            await db.settings.update_one(
+                {"key": "metadata_drive_folder_id"},
+                {"$set": {"key": "metadata_drive_folder_id", "value": folder_id}},
+                upsert=True,
+            )
+            logger.info(f"Resolved metadata folder: {folder_id}")
+            return folder_id
+    except Exception as e:
+        logger.warning(f"Metadata folder lookup failed, will create: {e}")
+
+    # 3. Create the folder
+    try:
+        folder = service.files().create(
+            body={
+                "name": METADATA_FOLDER_NAME,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [SHARED_DRIVE_ID],
+            },
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
+        folder_id = folder["id"]
+        # Make the folder itself anyone-with-link readable too.
+        _make_public(service, folder_id)
+        await db.settings.update_one(
+            {"key": "metadata_drive_folder_id"},
+            {"$set": {"key": "metadata_drive_folder_id", "value": folder_id}},
+            upsert=True,
+        )
+        logger.info(f"Created metadata folder: {folder_id}")
+        return folder_id
+    except Exception as e:
+        logger.error(f"Failed to create metadata folder: {e}")
+        return None
+
+
+async def upload_to_drive(db, file_path, filename, folder_name=None):
+    """Upload the trimmed clip to the 'T2AV Video links' Shared Drive.
+
+    Sets the file sharing to 'Anyone with the link → Reader' so the QR / admin
+    can preview without granting per-user access. Returns (file_id, drive_link).
+    """
     from googleapiclient.http import MediaFileUpload
 
     setting = await db.settings.find_one({"key": "google_drive_service_account"})
@@ -224,29 +326,57 @@ async def upload_to_drive(db, file_path, filename, folder_name=None):
         return None, None
 
     try:
-        creds = service_account.Credentials.from_service_account_info(
-            setting["value"], scopes=["https://www.googleapis.com/auth/drive"]
-        )
-        service = build('drive', 'v3', credentials=creds)
-
-        file_metadata = {
-            'name': filename,
-            'parents': [SHARED_DRIVE_ID]
-        }
-
-        media = MediaFileUpload(file_path, mimetype='video/mp4', resumable=True)
+        service = _build_drive_service(setting["value"])
+        file_metadata = {"name": filename, "parents": [SHARED_DRIVE_ID]}
+        media = MediaFileUpload(file_path, mimetype="video/mp4", resumable=True)
         file = service.files().create(
             body=file_metadata,
             media_body=media,
-            fields='id,webViewLink',
-            supportsAllDrives=True
+            fields="id,webViewLink",
+            supportsAllDrives=True,
         ).execute()
-
-        file_id = file.get('id')
+        file_id = file.get("id")
+        _make_public(service, file_id)
         drive_link = f"https://drive.google.com/file/d/{file_id}/view?usp=drivesdk"
-        logger.info(f"Uploaded to Shared Drive: {filename} -> {drive_link}")
+        logger.info(f"Uploaded video to Drive (public): {filename} -> {drive_link}")
         return file_id, drive_link
-
     except Exception as e:
         logger.error(f"Drive upload error: {e}")
+        return None, None
+
+
+async def upload_metadata_json(db, payload: dict, filename: str):
+    """Upload a JSON snapshot of the task metadata to the ``T2AV Meta Data`` folder.
+
+    Returns (file_id, drive_link) or (None, None) on failure. The file is made
+    publicly readable so the link can be shared with reviewers / analysts.
+    """
+    from googleapiclient.http import MediaIoBaseUpload
+
+    setting = await db.settings.find_one({"key": "google_drive_service_account"})
+    if not setting:
+        logger.error("Metadata backup skipped — no Drive service account configured")
+        return None, None
+
+    try:
+        service = _build_drive_service(setting["value"])
+        folder_id = await _resolve_metadata_folder(db, service)
+        if not folder_id:
+            return None, None
+
+        body_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+        media = MediaIoBaseUpload(io.BytesIO(body_bytes), mimetype="application/json", resumable=False)
+        file = service.files().create(
+            body={"name": filename, "parents": [folder_id]},
+            media_body=media,
+            fields="id,webViewLink",
+            supportsAllDrives=True,
+        ).execute()
+        file_id = file.get("id")
+        _make_public(service, file_id)
+        link = f"https://drive.google.com/file/d/{file_id}/view?usp=drivesdk"
+        logger.info(f"Metadata snapshot uploaded (public): {filename} -> {link}")
+        return file_id, link
+    except Exception as e:
+        logger.error(f"Metadata upload error: {e}")
         return None, None

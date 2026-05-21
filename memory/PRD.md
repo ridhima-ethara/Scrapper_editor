@@ -43,6 +43,12 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Drive Public Sharing + Metadata Backup (Feb 2026)
+- Every Drive upload (videos AND the new metadata JSON snapshots) now has `type=anyone, role=reader` permission applied automatically via `_make_public()` in `drive_utils.py`. Idempotent — already-shared files are a no-op.
+- New helper `upload_metadata_json(db, payload, filename)` writes a per-submission JSON file to a `T2AV Meta Data` subfolder inside the same Shared Drive. The folder is auto-discovered or created on first use and the folder ID is cached in `settings.metadata_drive_folder_id`.
+- Hooked into `/api/tasks/{id}/submit` — every submission now produces a JSON snapshot containing: candidate name/email/user_id, task_id, video metadata (resolution/fps/asr/duration/trim_start_end/youtube_url/title/channel), category/subcategory/description, topic/prompt/style/word_count, QC state (linter passed, bypass status, snapshot, checked_at), Drive video link/file_id, submitted_at, exported_at. Filename pattern: `{tasker_name}__{task_id}.json`.
+- Backfilled the public-link permission on the 4 pre-existing video files in `T2AV Video links`.
+
 ## Notifications + Profile + QR Actions (Feb 2026)
 - **Notifications inbox** (`/api/notifications`): per-user with unread counter. Fan-out helpers `notify_user()` and `notify_role()` push events into the `notifications` collection. Hooked into: task approved → tasker; prompt issue → tasker; task rejected → tasker; bypass requested → all QRs; new submission → all QRs; QR picks up own task → self.
 - **Bell in Topbar** polls `/api/notifications` every 30 s. Unread badge + dropdown. Clicking a notification routes the user to the relevant page and marks it read. `Mark all read` button included.
