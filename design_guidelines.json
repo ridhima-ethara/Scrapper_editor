@@ -1,0 +1,124 @@
+{
+  "theme": "Dark",
+  "archetype": "Archetype 4 (Swiss & High-Contrast - Dark variant) adapted for Teal+Black",
+  "global_rules": {
+    "spacing_philosophy": "Generous Spacing, Mobile-first, Optical alignment over geometrical alignment. Minimum padding for inner containers is p-6 or p-8.",
+    "layout_mode": "Control Room Grid. Base grid 1 md:grid-cols-3 lg:grid-cols-4 for dashboard. Tight gap-4 or gap-6 for data elements, but large gaps for outer sections. 1px borders everywhere. Split pane layouts for Video Review (Player left, metadata right).",
+    "animation": "Minimalist micro-interactions. Fast transitions. Framer motion for modal entrances.",
+    "accessibility": "Must meet APCA contrast standards. Focus states must have higher contrast.",
+    "border_radius": "Rounded-sm or rounded-none for sharp, technical look."
+  },
+  "colors": {
+    "background": {
+      "default": "#050505",
+      "surface": "#0F0F0F",
+      "surface_elevated": "#141414",
+      "surface_overlay": "rgba(10, 10, 10, 0.8)",
+      "video_player_bg": "#000000"
+    },
+    "border": {
+      "default": "#1A2222",
+      "strong": "#263535",
+      "focus": "#14B8A6"
+    },
+    "text": {
+      "primary": "#F8FAFC",
+      "secondary": "#94A3B8",
+      "muted": "#475569",
+      "accent": "#5EEAD4"
+    },
+    "brand": {
+      "primary": "#0D9488",
+      "primary_hover": "#14B8A6",
+      "destructive": "#EF4444",
+      "destructive_hover": "#DC2626",
+      "warning": "#F59E0B",
+      "success": "#10B981"
+    }
+  },
+  "typography": {
+    "headings": {
+      "font_family": "'Cabinet Grotesk', sans-serif",
+      "weights": ["500", "700"],
+      "tracking": "tracking-tight"
+    },
+    "body": {
+      "font_family": "'IBM Plex Sans', sans-serif",
+      "weights": ["400", "500"]
+    },
+    "mono": {
+      "font_family": "'JetBrains Mono', monospace",
+      "usage": "Code blocks, Prompt Editor, Video Timestamps, Metadata Tags"
+    },
+    "scales": {
+      "h1": "text-3xl sm:text-4xl lg:text-5xl",
+      "h2": "text-2xl sm:text-3xl",
+      "h3": "text-xl sm:text-2xl",
+      "body": "text-sm",
+      "small": "text-xs uppercase tracking-[0.1em]"
+    }
+  },
+  "components": {
+    "buttons": {
+      "primary": "bg-[#0D9488] text-white hover:bg-[#14B8A6] rounded-sm transition-colors font-medium text-sm px-4 py-2",
+      "secondary": "bg-[#141414] border border-[#263535] text-[#F8FAFC] hover:border-[#14B8A6] rounded-sm transition-colors text-sm px-4 py-2",
+      "ghost": "text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#141414] rounded-sm transition-colors text-sm px-4 py-2"
+    },
+    "cards": {
+      "dashboard_widget": "bg-[#0F0F0F] border border-[#1A2222] rounded-sm p-4 hover:border-[#263535] transition-colors flex flex-col gap-2",
+      "video_item": "group bg-[#0A0A0A] border border-[#1A2222] rounded-sm overflow-hidden hover:border-[#0D9488] transition-all cursor-pointer"
+    },
+    "inputs": {
+      "default": "bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm text-[#F8FAFC] placeholder-[#475569] focus:outline-none focus:ring-1 focus:ring-[#14B8A6] focus:border-[#14B8A6] px-3 py-2 transition-all",
+      "prompt_editor": "bg-[#0A0A0A] border border-[#1A2222] rounded-sm text-sm font-mono text-[#F8FAFC] focus:ring-1 focus:ring-[#14B8A6] min-h-[120px] p-3"
+    },
+    "tables": {
+      "header": "text-xs uppercase tracking-wider text-[#94A3B8] font-medium pb-2 border-b border-[#1A2222]",
+      "row": "border-b border-[#1A2222]/50 hover:bg-[#141414] transition-colors text-sm text-[#F8FAFC]"
+    },
+    "badges": {
+      "status_active": "bg-[#0D9488]/10 text-[#5EEAD4] border border-[#0D9488]/30 px-2 py-0.5 rounded-sm text-xs",
+      "status_pending": "bg-[#F59E0B]/10 text-[#FCD34D] border border-[#F59E0B]/30 px-2 py-0.5 rounded-sm text-xs",
+      "status_rejected": "bg-[#EF4444]/10 text-[#FCA5A5] border border-[#EF4444]/30 px-2 py-0.5 rounded-sm text-xs"
+    }
+  },
+  "layouts": {
+    "auth": "min-h-screen bg-[#050505] flex items-center justify-center relative overflow-hidden. Use 'login_background' image absolutely positioned with a bg-black/80 overlay.",
+    "dashboard_shell": "grid grid-cols-1 md:grid-cols-[240px_1fr] min-h-screen bg-[#050505]",
+    "sidebar": "bg-[#050505] border-r border-[#1A2222] p-4 flex flex-col gap-6",
+    "topbar": "h-14 border-b border-[#1A2222] bg-[#050505]/80 backdrop-blur-xl flex items-center justify-between px-6 sticky top-0 z-40",
+    "video_workspace": "grid grid-cols-1 lg:grid-cols-[1.5fr_1fr] h-[calc(100vh-3.5rem)] overflow-hidden. Left: Video Player & Timeline. Right: Metadata, Prompt Editor, & Linter Panel.",
+    "metrics_grid": "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
+  },
+  "iconography": {
+    "library": "@phosphor-icons/react",
+    "style": "Regular weight for standard UI, Duotone for active states or important indicators."
+  },
+  "images": {
+    "login_background": {
+      "url": "https://static.prod-images.emergentagent.com/jobs/db0e1e3f-91f4-4172-877f-5d8e920bfd3f/images/600a410c3d3e818f9d37b6ea5c8eabebd6b23ba6d9268a429136e431614d046e.png",
+      "description": "Abstract dark tech background, glowing teal and cyan geometric data networks.",
+      "usage": "Use as an absolute background in the login/registration page with an overlay (e.g., bg-black/80 or bg-gradient-to-t) to ensure the login card stands out."
+    },
+    "dashboard_empty_state": {
+      "url": "https://static.prod-images.emergentagent.com/jobs/db0e1e3f-91f4-4172-877f-5d8e920bfd3f/images/3b94a924c224c1b4bc2eecd9583f716ba8e9da771488a8cf0f541221809e34b3.png",
+      "description": "Abstract minimalist dark UI visualization, subtle teal glowing nodes.",
+      "usage": "Use for empty states in tables or 'No tasks available' screens. Render at max 40vh, low opacity."
+    },
+    "video_placeholder": {
+      "url": "https://images.unsplash.com/photo-1638741631188-a42a58d5499c?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMzl8MHwxfHNlYXJjaHwyfHxwcm9mZXNzaW9uYWwlMjB2aWRlbyUyMGVkaXRpbmclMjBzdHVkaW8lMjBkYXJrfGVufDB8fHx8MTc3OTM3NjM5Mnww&ixlib=rb-4.1.0&q=85",
+      "description": "Professional video editing studio dark",
+      "usage": "Use as a fallback thumbnail for videos before they are fully loaded or for mock previews."
+    }
+  },
+  "instructions_to_main_agent": [
+    "Do NOT use 'Inter', 'Roboto', or 'Open Sans'. Install and use 'Cabinet Grotesk' for Headings, 'IBM Plex Sans' for Body, and 'JetBrains Mono' for Editor/Tech areas.",
+    "All interactive elements MUST have `data-testid` (e.g., `data-testid='login-submit-button'`).",
+    "Apply 'Control Room' grid rules for the Admin and Tasker dashboards: use full height on grid items, sharp 1px borders, and minimize empty dead space.",
+    "For the Video Workspace (Tasker Dashboard), do NOT make the user scroll endlessly. Use a fixed-height split-pane layout where the video player is sticky or takes up the left pane, and the scrollable metadata/prompt form is on the right pane.",
+    "Never use pure white (#FFFFFF) for backgrounds. Stick to the provided dark scale (#050505 to #1A1A1A).",
+    "Use Phosphor icons. Provide installation command if not present (`npm install @phosphor-icons/react` or `yarn add @phosphor-icons/react`).",
+    "Use Shadcn UI for complex components (Dropdown, Calendar, Select, Dialog). Customize them to remove default Vercel border-radii (use rounded-sm) and match the #1A2222 border color.",
+    "For the linter QC in prompt creation, use a Monospace font area. Highlight errors with the `destructive` color (#EF4444)."
+  ]
+}
