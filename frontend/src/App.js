@@ -54,7 +54,6 @@ function App() {
           <Route path="/users" element={<ProtectedRoute allowedRoles={["admin"]}><UserManagement /></ProtectedRoute>} />
           <Route path="/discovery" element={<ProtectedRoute allowedRoles={["admin"]}><VideoDiscovery /></ProtectedRoute>} />
           <Route path="/submissions" element={<ProtectedRoute allowedRoles={["admin"]}><Submissions /></ProtectedRoute>} />
-          <Route path="/export" element={<ProtectedRoute allowedRoles={["admin"]}><ExportPage /></ProtectedRoute>} />
           <Route path="/audit" element={<ProtectedRoute allowedRoles={["admin"]}><AuditLogs /></ProtectedRoute>} />
 
           {/* Tasker routes */}

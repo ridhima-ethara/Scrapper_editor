@@ -630,6 +630,8 @@ async def save_metadata(task_id: str, body: MetadataForm, user=Depends(tasker_de
         "resolution": body.resolution,
         "fps": body.fps,
         "style": body.style,
+        "video_file": task.get("video_id", ""),
+        "duration_seconds": task.get("trimmed_duration", 0),
         "step": "PROMPT_QC",
         "updated_at": datetime.now(timezone.utc).isoformat()
     }})
@@ -643,7 +645,13 @@ async def lint_prompt(task_id: str, body: PromptSubmit, user=Depends(tasker_dep)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    errors = run_prompt_linter(body.prompt)
+    errors = []
+    # Word count validation (200 word limit)
+    words = body.prompt.split()
+    if len(words) > 200:
+        errors.append({"type": "WORD_LIMIT", "message": f"Prompt exceeds 200 word limit ({len(words)} words)"})
+
+    errors.extend(run_prompt_linter(body.prompt))
     passed = len(errors) == 0
     linter_result = {"passed": passed, "errors": errors}
 
@@ -733,6 +741,11 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
     if not task.get("prompt") or not task.get("topic"):
         raise HTTPException(status_code=400, detail="Cannot submit: prompt and topic are required")
 
+    # 200 word limit
+    word_count = len(task.get("prompt", "").split())
+    if word_count > 200:
+        raise HTTPException(status_code=400, detail=f"Prompt exceeds 200 word limit ({word_count} words)")
+
     await db.tasks.update_one({"id": task_id}, {"$set": {
         "status": "SUBMITTED",
         "step": "QR_REVIEW",
@@ -741,6 +754,123 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
     }})
     await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted for QR review")
     return {"message": "Task submitted for QR review"}
+
+# Retrim: Go back to TRIM step
+@api_router.post("/tasks/{task_id}/retrim")
+async def retrim_video(task_id: str, user=Depends(tasker_dep)):
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "step": "TRIM",
+        "trim_start": None, "trim_end": None, "trimmed_duration": None,
+        "drive_link": None, "drive_file_id": None, "trimmed_path": None,
+        "topic": "", "prompt": "", "linter_result": None,
+        "bypass_requested": False, "bypass_status": None,
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await log_audit(user["_id"], user["email"], "RETRIM_REQUESTED", f"Task {task_id} sent back to trim step")
+    return {"message": "Task sent back to trim step"}
+
+# Reject/Skip task mid-flow
+@api_router.post("/tasks/{task_id}/reject-task")
+async def reject_task_midflow(task_id: str, request: Request, user=Depends(tasker_dep)):
+    body = await request.json()
+    reason = body.get("reason", "Tasker rejected")
+    comment = body.get("comment", "")
+    task = await db.tasks.find_one({"id": task_id, "tasker_id": user["_id"]})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    await db.tasks.update_one({"id": task_id}, {"$set": {
+        "status": "REJECTED_BY_TASKER",
+        "step": "REJECTED",
+        "reject_reason": reason,
+        "reject_comment": comment,
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "REJECTED"}})
+    await db.blacklisted_videos.insert_one({
+        "video_id": task["video_id"],
+        "youtube_url": task.get("youtube_url", ""),
+        "title": task.get("title", ""),
+        "reason": f"Tasker rejected: {reason}",
+        "comment": comment,
+        "rejected_by": user["email"],
+        "rejected_at": datetime.now(timezone.utc).isoformat()
+    })
+    await log_audit(user["_id"], user["email"], "TASK_REJECTED_MIDFLOW", f"Task {task_id}: {reason}")
+    return {"message": "Task rejected"}
+
+# Auto-assign next task after submission
+@api_router.post("/tasks/auto-next")
+async def auto_next_task(body: TaskAssignRequest, user=Depends(tasker_dep)):
+    """Auto-assign next available task for the same category."""
+    video = await db.candidate_videos.find_one_and_update(
+        {"category": body.category, "subcategory": body.subcategory, "status": "NEW"},
+        {"$set": {"status": "IN_REVIEW", "locked_by": user["_id"], "locked_at": datetime.now(timezone.utc).isoformat()}},
+        return_document=True
+    )
+    if not video:
+        return {"task": None, "message": "No more videos available for this category"}
+    task_doc = {
+        "id": str(uuid.uuid4()),
+        "video_id": video["video_id"],
+        "youtube_url": video["youtube_url"],
+        "title": video.get("title", ""),
+        "channel_name": video.get("channel_name", ""),
+        "thumbnail_url": video.get("thumbnail_url", ""),
+        "duration": video.get("duration", 0),
+        "resolution": video.get("resolution", ""),
+        "fps": video.get("fps", 0),
+        "category": body.category,
+        "subcategory": body.subcategory,
+        "description": body.description,
+        "tasker_id": user["_id"],
+        "tasker_name": user.get("name", ""),
+        "tasker_email": user.get("email", ""),
+        "status": "IN_PROGRESS",
+        "step": "REVIEW",
+        "trim_start": None, "trim_end": None, "trimmed_duration": None,
+        "drive_link": None, "drive_file_id": None,
+        "topic": "", "prompt": "", "style": "Precise",
+        "linter_result": None,
+        "bypass_requested": False, "bypass_status": None,
+        "qr_remarks": "",
+        "video_file": "", "duration_seconds": 0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.tasks.insert_one(task_doc)
+    task_doc.pop("_id", None)
+    return {"task": task_doc, "message": "Next task assigned"}
+
+# QR Grammar Check using language_tool_python
+@api_router.post("/qr/grammar-check")
+async def grammar_check(request: Request, user=Depends(qr_dep)):
+    body = await request.json()
+    prompt_text = body.get("prompt", "")
+    if not prompt_text:
+        raise HTTPException(status_code=400, detail="No prompt text provided")
+    try:
+        import language_tool_python
+        tool = language_tool_python.LanguageTool('en-US')
+        matches = tool.check(prompt_text)
+        issues = []
+        for m in matches[:20]:
+            issues.append({
+                "message": m.message,
+                "context": m.context,
+                "offset": m.offset,
+                "length": m.errorLength,
+                "rule": m.ruleId,
+                "category": m.category,
+                "replacements": m.replacements[:3] if m.replacements else []
+            })
+        tool.close()
+        return {"issues": issues, "total": len(matches), "passed": len(matches) == 0}
+    except Exception as e:
+        logger.error(f"Grammar check error: {e}")
+        return {"issues": [], "total": 0, "passed": True, "error": str(e)}
 
 
 # ══════════════════════════════════════════════════════

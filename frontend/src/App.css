@@ -1,63 +1,89 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&display=swap');
 
-/* Cabinet Grotesk from CDN */
-@font-face {
-  font-family: 'Cabinet Grotesk';
-  src: url('https://fonts.cdnfonts.com/css/cabinet-grotesk');
-  font-weight: 500 700;
-  font-display: swap;
-}
-
-* {
-  box-sizing: border-box;
-}
+* { box-sizing: border-box; }
 
 body {
-  font-family: 'IBM Plex Sans', -apple-system, sans-serif;
+  font-family: 'DM Sans', 'IBM Plex Sans', -apple-system, sans-serif;
   background: #050505;
   color: #F8FAFC;
   margin: 0;
-  padding: 0;
   -webkit-font-smoothing: antialiased;
 }
 
 h1, h2, h3, h4, h5, h6 {
-  font-family: 'Cabinet Grotesk', 'IBM Plex Sans', sans-serif;
-  letter-spacing: -0.025em;
+  font-family: 'DM Sans', sans-serif;
+  letter-spacing: -0.02em;
 }
 
-code, pre, .font-mono {
-  font-family: 'JetBrains Mono', monospace;
-}
+code, pre, .font-mono { font-family: 'JetBrains Mono', monospace; }
 
-/* Custom scrollbar */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: #050505;
-}
-::-webkit-scrollbar-thumb {
-  background: #1A2222;
-  border-radius: 2px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #263535;
-}
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #1A2222; border-radius: 10px; }
+::-webkit-scrollbar-thumb:hover { background: #263535; }
+
+::selection { background: #0D9488; color: #F8FAFC; }
 
 /* Smooth transitions */
-a, button, input, select, textarea {
-  transition: all 0.15s ease;
+a, button, input, select, textarea { transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1); }
+
+/* Card hover glow */
+.card-glow:hover {
+  box-shadow: 0 0 0 1px rgba(13, 148, 136, 0.3), 0 4px 20px rgba(13, 148, 136, 0.08);
 }
 
-/* Remove default focus outline, use custom */
-input:focus, select:focus, textarea:focus, button:focus-visible {
-  outline: none;
+/* Subtle entrance animation */
+@keyframes fadeSlideUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
-/* Selection */
-::selection {
-  background: #0D9488;
-  color: #F8FAFC;
+.animate-in {
+  animation: fadeSlideUp 0.3s cubic-bezier(0.4, 0, 0.2, 1) forwards;
 }
+
+/* Staggered children */
+.stagger-children > *:nth-child(1) { animation-delay: 0ms; }
+.stagger-children > *:nth-child(2) { animation-delay: 50ms; }
+.stagger-children > *:nth-child(3) { animation-delay: 100ms; }
+.stagger-children > *:nth-child(4) { animation-delay: 150ms; }
+.stagger-children > *:nth-child(5) { animation-delay: 200ms; }
+.stagger-children > *:nth-child(6) { animation-delay: 250ms; }
+
+/* Pulse dot */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+.pulse-dot { animation: pulse-dot 2s ease-in-out infinite; }
+
+/* Range slider styling */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 28px;
+  background: #14B8A6;
+  border-radius: 3px;
+  cursor: grab;
+  border: 2px solid #0D9488;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+}
+input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; background: #5EEAD4; }
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 100%;
+  background: transparent;
+}
+
+/* Number input no spinners */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] { -moz-appearance: textfield; }

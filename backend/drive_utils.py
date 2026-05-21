@@ -86,10 +86,13 @@ async def trim_video_ffmpeg(input_path, video_id, trim_start, trim_end):
 
 
 async def upload_to_drive(db, file_path, filename, folder_name=None):
-    """Upload file to Google Drive using service account. Returns shareable link."""
+    """Upload file to Google Drive using service account. Uploads to shared folder."""
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
+
+    # Target folder ID from user's shared Drive folder
+    TARGET_FOLDER_ID = "173bRvzxI_DrLRDPuc3EHi0Vhgssk1ylf"
 
     setting = await db.settings.find_one({"key": "google_drive_service_account"})
     if not setting:
@@ -103,41 +106,21 @@ async def upload_to_drive(db, file_path, filename, folder_name=None):
         )
         service = build('drive', 'v3', credentials=creds)
 
-        # Find or create folder
-        folder_id = None
-        if folder_name:
-            query = f"name='{folder_name}' and mimeType='application/vnd.google-apps.folder' and trashed=false"
-            results = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
-            folders = results.get('files', [])
-            if folders:
-                folder_id = folders[0]['id']
-            else:
-                folder_metadata = {
-                    'name': folder_name,
-                    'mimeType': 'application/vnd.google-apps.folder'
-                }
-                folder = service.files().create(body=folder_metadata, fields='id').execute()
-                folder_id = folder['id']
-                # Make folder publicly accessible
-                service.permissions().create(
-                    fileId=folder_id,
-                    body={'type': 'anyone', 'role': 'reader'}
-                ).execute()
-
-        # Upload file
-        file_metadata = {'name': filename}
-        if folder_id:
-            file_metadata['parents'] = [folder_id]
+        # Upload file to the target folder
+        file_metadata = {'name': filename, 'parents': [TARGET_FOLDER_ID]}
 
         media = MediaFileUpload(file_path, mimetype='video/mp4', resumable=True)
         file = service.files().create(body=file_metadata, media_body=media, fields='id,webViewLink').execute()
 
         file_id = file.get('id')
         # Make publicly accessible
-        service.permissions().create(
-            fileId=file_id,
-            body={'type': 'anyone', 'role': 'reader'}
-        ).execute()
+        try:
+            service.permissions().create(
+                fileId=file_id,
+                body={'type': 'anyone', 'role': 'reader'}
+            ).execute()
+        except Exception as pe:
+            logger.warning(f"Could not set permissions: {pe}")
 
         drive_link = f"https://drive.google.com/file/d/{file_id}/view?usp=sharing"
         logger.info(f"Uploaded {filename} to Drive: {drive_link}")
