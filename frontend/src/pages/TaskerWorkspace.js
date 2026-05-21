@@ -123,31 +123,23 @@ export default function TaskerWorkspace() {
     else api.get("/videos/categories").then(r => setCategoriesData(r.data)).catch(() => {});
   }, [taskId, loadTask]);
 
-  // Poll download status when on TRIM step and download not complete
+  // Poll download status until complete (works on ANY step, not just TRIM)
   useEffect(() => {
-    if (!task || task.step !== "TRIM" || task.download_status === "completed") return;
-    const interval = setInterval(async () => {
-      try {
-        const { data } = await api.get(`/tasks/${task.id}/download-status`);
-        if (data.download_status === "completed" || data.download_status === "failed") {
-          loadTask(task.id);
-        }
-      } catch {}
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [task?.id, task?.step, task?.download_status, loadTask]);
-
-  // Poll drive upload status after trimming
-  useEffect(() => {
-    if (!task || !task.trimmed_duration || task.drive_link) return;
-    const interval = setInterval(async () => {
-      try {
-        const { data } = await api.get(`/tasks/${task.id}/drive-status`);
-        if (data.ready) loadTask(task.id);
-      } catch {}
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [task?.id, task?.trimmed_duration, task?.drive_link, loadTask]);
+    if (!task || !task.id) return;
+    // Keep polling if download is in progress or just started
+    if (task.download_status === "completed" || task.download_status === "failed") return;
+    if (!task.download_status || task.download_status === "downloading") {
+      const interval = setInterval(async () => {
+        try {
+          const { data } = await api.get(`/tasks/${task.id}/drive-status`);
+          if (data.download_status === "completed" || data.download_status === "failed") {
+            loadTask(task.id);
+          }
+        } catch {}
+      }, 3000);
+      return () => clearInterval(interval);
+    }
+  }, [task?.id, task?.download_status, loadTask]);
 
   const retryDownload = async () => {
     setLoading(true); setError("");
@@ -334,10 +326,16 @@ export default function TaskerWorkspace() {
         {/* LEFT: Video */}
         <div className="bg-black flex flex-col border-r border-[#151919]">
           <div className="flex-1 flex items-center justify-center relative">
-            {/* Show cached trimmed video if downloaded, otherwise YouTube embed */}
+            {/* Show cached trimmed video after download completes, otherwise YouTube */}
             {task.download_status === "completed" && task.trimmed_path ? (
               <video data-testid="video-player" controls className="w-full h-full object-contain bg-black"
-                src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video`} />
+                key={`local-${task.id}-${task.trimmed_path}`}
+                src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?t=${Date.now()}`} />
+            ) : task.download_status === "downloading" ? (
+              <div className="flex flex-col items-center gap-3">
+                <Spinner size={32} className="animate-spin text-teal-400" />
+                <p className="text-sm text-slate-400">Downloading trimmed clip...</p>
+              </div>
             ) : task.youtube_url ? (
               <iframe data-testid="video-player"
                 src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(step === "TRIM" ? trimStart : 0)}`}
@@ -349,9 +347,10 @@ export default function TaskerWorkspace() {
           <div className="bg-[#0A0A0A] border-t border-[#151919] px-4 py-2.5 flex items-center gap-5 text-[11px] flex-wrap">
             <span className="text-slate-500">Res: <span className="text-white font-mono">{task.resolution}</span></span>
             <span className="text-slate-500">FPS: <span className="text-white font-mono">{task.fps}</span></span>
-            <span className="text-slate-500">Duration: <span className="text-white font-mono">{task.duration}s</span></span>
+            <span className="text-slate-500">Duration: <span className="text-white font-mono">{task.trimmed_duration ? `${task.trimmed_duration.toFixed(1)}s (trimmed)` : `${task.duration}s`}</span></span>
             <span className="text-slate-500">Channel: <span className="text-white">{task.channel_name}</span></span>
-            {task.download_status === "completed" && <span className="text-emerald-400 ml-auto font-semibold">Trimmed clip cached</span>}
+            {task.download_status === "completed" && <span className="text-emerald-400 font-semibold ml-auto">Playing trimmed clip from cache</span>}
+            {task.download_status === "downloading" && <span className="text-amber-400 font-semibold ml-auto">Downloading...</span>}
             {task.drive_link && <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-teal-400 hover:underline">Drive</a>}
           </div>
 

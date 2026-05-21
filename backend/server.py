@@ -631,70 +631,89 @@ async def serve_trimmed_video(task_id: str, user=Depends(current_user_dep)):
     return FileResponse(file_path, media_type="video/mp4", filename=f"trim_{task.get('video_id','clip')}.mp4")
 
 async def _background_section_download(task_id, video_id, youtube_url, trim_start, trim_end):
-    """Download only the trimmed section via yt-dlp --download-sections to cache.
-    Does NOT upload to Drive — that happens on task submit."""
+    """Download full video, then FFmpeg-cut to trimmed section.
+    Two-step approach is more reliable than --download-sections which fails with HLS streams."""
     trimmed_dir = "/app/backend/trimmed"
+    downloads_dir = "/app/backend/downloads"
     os.makedirs(trimmed_dir, exist_ok=True)
-    output_path = os.path.join(trimmed_dir, f"{task_id}_{video_id}.%(ext)s")
+    os.makedirs(downloads_dir, exist_ok=True)
+
+    # Unique paths per task for concurrent safety
+    full_video_path = os.path.join(downloads_dir, f"{video_id}.%(ext)s")
+    trimmed_output = os.path.join(trimmed_dir, f"{task_id}_{video_id}.mp4")
 
     env = os.environ.copy()
     env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
 
-    section_arg = f"*{int(trim_start)}-{int(trim_end)}"
-    cmd = [
-        "/root/.venv/bin/yt-dlp",
-        "--impersonate", "chrome",
-        "--remote-components", "ejs:github",
-        "--download-sections", section_arg,
-        "-f", "best[height<=720]/best",
-        "-o", output_path,
-        "--no-playlist",
-        "--force-overwrites",
-        youtube_url
-    ]
-
     try:
-        logger.info(f"[Task {task_id}] Downloading section {trim_start}s-{trim_end}s of {video_id}")
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
-
-        # Find the downloaded file
+        # Step 1: Download full video (may already exist from cache)
         import glob
-        found_path = None
-        patterns = [
-            os.path.join(trimmed_dir, f"{task_id}_{video_id}.mp4"),
-            os.path.join(trimmed_dir, f"{task_id}_{video_id}.mkv"),
-            os.path.join(trimmed_dir, f"{task_id}_{video_id}.webm"),
-        ]
-        for p in patterns:
-            if os.path.exists(p) and os.path.getsize(p) > 1000:
-                found_path = p
-                break
-        if not found_path:
-            for m in glob.glob(os.path.join(trimmed_dir, f"{task_id}_{video_id}*")):
-                if os.path.getsize(m) > 1000:
-                    found_path = m
-                    break
+        existing = glob.glob(os.path.join(downloads_dir, f"{video_id}.*"))
+        existing = [f for f in existing if os.path.getsize(f) > 10000]
 
-        if found_path:
-            size_mb = os.path.getsize(found_path) / (1024 * 1024)
-            logger.info(f"[Task {task_id}] Section downloaded to cache: {found_path} ({size_mb:.1f} MB)")
+        if existing:
+            full_path = existing[0]
+            logger.info(f"[Task {task_id}] Using cached full video: {full_path}")
+        else:
+            logger.info(f"[Task {task_id}] Downloading full video {video_id}")
+            cmd = [
+                "/root/.venv/bin/yt-dlp",
+                "--impersonate", "chrome",
+                "--remote-components", "ejs:github",
+                "-f", "best[height<=720]/best",
+                "-o", full_video_path,
+                "--no-playlist",
+                "--force-overwrites",
+                youtube_url
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+
+            # Find downloaded file
+            existing = glob.glob(os.path.join(downloads_dir, f"{video_id}.*"))
+            existing = [f for f in existing if os.path.getsize(f) > 10000]
+            if not existing:
+                logger.error(f"[Task {task_id}] Full video download failed")
+                await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+                return
+            full_path = existing[0]
+            logger.info(f"[Task {task_id}] Full video downloaded: {full_path} ({os.path.getsize(full_path)} bytes)")
+
+        # Step 2: FFmpeg cut to trimmed section
+        duration = trim_end - trim_start
+        ffmpeg_cmd = [
+            "ffmpeg", "-y",
+            "-ss", str(trim_start),
+            "-i", full_path,
+            "-t", str(duration),
+            "-c:v", "libx264", "-c:a", "aac",
+            "-preset", "fast", "-movflags", "+faststart",
+            trimmed_output
+        ]
+        logger.info(f"[Task {task_id}] FFmpeg cutting {trim_start}s-{trim_end}s")
+        proc = await asyncio.create_subprocess_exec(
+            *ffmpeg_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+
+        if os.path.exists(trimmed_output) and os.path.getsize(trimmed_output) > 1000:
+            size_mb = os.path.getsize(trimmed_output) / (1024 * 1024)
+            logger.info(f"[Task {task_id}] Trimmed clip ready: {trimmed_output} ({size_mb:.1f} MB)")
             await db.tasks.update_one({"id": task_id}, {"$set": {
                 "download_status": "completed",
-                "trimmed_path": found_path,
+                "trimmed_path": trimmed_output,
             }})
         else:
-            stderr_text = stderr.decode()[:500] if stderr else "unknown"
-            logger.error(f"[Task {task_id}] Section download failed: {stderr_text}")
+            logger.error(f"[Task {task_id}] FFmpeg trim failed: {stderr.decode()[:300]}")
             await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
 
     except asyncio.TimeoutError:
-        logger.error(f"[Task {task_id}] Section download timed out (300s)")
+        logger.error(f"[Task {task_id}] Download/trim timed out")
         await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
     except Exception as e:
-        logger.error(f"[Task {task_id}] Section download error: {e}")
+        logger.error(f"[Task {task_id}] Download/trim error: {e}")
         await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
 
 # Step 3: Metadata Form
