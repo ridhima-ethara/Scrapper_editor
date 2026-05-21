@@ -233,6 +233,49 @@ async def list_users(user=Depends(admin_dep)):
     users = await db.users.find({}, {"password_hash": 0}).to_list(1000)
     return serialize_docs(users)
 
+@api_router.post("/admin/users/bulk-role")
+async def bulk_assign_role(request: Request, user=Depends(admin_dep)):
+    """Apply the same role set to many users in one shot.
+
+    Body: ``{"user_ids": ["...", "..."], "roles": ["tasker", "qr"]}``.
+    """
+    body = await request.json()
+    user_ids = body.get("user_ids") or []
+    roles_in = body.get("roles") or []
+    if not user_ids or not roles_in:
+        raise HTTPException(status_code=400, detail="user_ids and roles are required")
+
+    valid = {"admin", "tasker", "qr", "pending"}
+    seen, normalised = [], []
+    for r in roles_in:
+        if r not in valid:
+            raise HTTPException(status_code=400, detail=f"Invalid role: {r}")
+        if r not in seen:
+            seen.append(r)
+            normalised.append(r)
+    if not normalised:
+        raise HTTPException(status_code=400, detail="At least one role is required")
+
+    obj_ids = []
+    for uid in user_ids:
+        try:
+            obj_ids.append(ObjectId(uid))
+        except Exception:
+            continue
+    if not obj_ids:
+        raise HTTPException(status_code=400, detail="No valid user_ids provided")
+
+    result = await db.users.update_many(
+        {"_id": {"$in": obj_ids}},
+        {"$set": {"role": normalised[0], "roles": normalised}},
+    )
+    await log_audit(
+        user["_id"], user["email"], "ROLE_BULK_ASSIGNED",
+        f"Roles {normalised} applied to {result.modified_count}/{len(obj_ids)} users",
+    )
+    return {"modified": result.modified_count, "matched": result.matched_count, "roles": normalised}
+
+
 @api_router.put("/admin/users/{user_id}/role")
 async def update_user_role(user_id: str, body: RoleUpdate, user=Depends(admin_dep)):
     """Assign one OR multiple roles to a user.

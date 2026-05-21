@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
-import { UserCircle, Key, Eye, EyeSlash, X, Check, CaretDown } from "@phosphor-icons/react";
+import { UserCircle, Key, Eye, EyeSlash, X, Check, CaretDown, UserPlus, Users as UsersIcon } from "@phosphor-icons/react";
 
 const ROLES = ["admin", "tasker", "qr", "pending"];
+const ASSIGNABLE_ROLES = ["admin", "tasker", "qr"]; // 'pending' isn't usually a bulk target
 const ROLE_LABELS = { admin: "Admin", tasker: "Tasker", qr: "QR", pending: "Pending" };
 const ROLE_BADGE = {
   admin:   "bg-teal-500/10 text-teal-300 border-teal-500/30",
@@ -105,11 +106,25 @@ export default function UserManagement() {
   const [showPw, setShowPw] = useState(false);
   const [pwMsg, setPwMsg] = useState("");
   const [search, setSearch] = useState("");
+  // Tab: "all" or "pending". The pending tab also enables bulk select.
+  const [tab, setTab] = useState("all");
+  // Bulk-select state — keyed on _id (only meaningful inside the pending tab).
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [bulkRoles, setBulkRoles] = useState(["tasker"]);
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkMsg, setBulkMsg] = useState("");
 
-  const fetchUsers = () => { api.get("/admin/users").then(r => setUsers(r.data)).catch(() => {}).finally(() => setLoading(false)); };
+  const fetchUsers = () => {
+    api.get("/admin/users").then(r => setUsers(r.data)).catch(() => {}).finally(() => setLoading(false));
+  };
   useEffect(() => { fetchUsers(); }, []);
+  // Reset bulk state whenever the tab or user list changes.
+  useEffect(() => { setSelectedIds(new Set()); setBulkMsg(""); }, [tab, users.length]);
 
-  const toggleStatus = async (userId, currentStatus) => { await api.put(`/admin/users/${userId}/status`, { status: currentStatus === "active" ? "inactive" : "active" }); fetchUsers(); };
+  const toggleStatus = async (userId, currentStatus) => {
+    await api.put(`/admin/users/${userId}/status`, { status: currentStatus === "active" ? "inactive" : "active" });
+    fetchUsers();
+  };
 
   const resetPassword = async () => {
     if (!pwModal || newPassword.length < 6) { setPwMsg("Min 6 characters"); return; }
@@ -120,7 +135,52 @@ export default function UserManagement() {
     } catch (err) { setPwMsg(err.response?.data?.detail || "Failed"); }
   };
 
-  const filtered = users.filter(u => u.name?.toLowerCase().includes(search.toLowerCase()) || u.email?.toLowerCase().includes(search.toLowerCase()));
+  // Helper: a user "is pending" if any of their roles is 'pending' OR they have no real role yet.
+  const isPending = (u) => {
+    const rs = u.roles && u.roles.length ? u.roles : [u.role].filter(Boolean);
+    return rs.length === 0 || rs.every(r => r === "pending") || rs.includes("pending");
+  };
+
+  const visible = users.filter(u =>
+    (tab === "pending" ? isPending(u) : true) &&
+    (u.name?.toLowerCase().includes(search.toLowerCase()) ||
+     u.email?.toLowerCase().includes(search.toLowerCase()))
+  );
+
+  const allSelected = visible.length > 0 && visible.every(u => selectedIds.has(u._id));
+  const toggleAll = () => {
+    if (allSelected) setSelectedIds(new Set());
+    else setSelectedIds(new Set(visible.map(u => u._id)));
+  };
+  const toggleOne = (id) => {
+    const next = new Set(selectedIds);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    setSelectedIds(next);
+  };
+  const toggleBulkRole = (r) => {
+    setBulkRoles(prev => prev.includes(r) ? prev.filter(x => x !== r) : [...prev, r]);
+  };
+
+  const bulkAssign = async () => {
+    if (selectedIds.size === 0 || bulkRoles.length === 0) {
+      setBulkMsg("Select at least one user and one role.");
+      return;
+    }
+    setBulkSaving(true); setBulkMsg("");
+    try {
+      const { data } = await api.post("/admin/users/bulk-role", {
+        user_ids: Array.from(selectedIds),
+        roles: bulkRoles,
+      });
+      setBulkMsg(`Assigned ${bulkRoles.join(", ")} to ${data.modified} user(s).`);
+      setSelectedIds(new Set());
+      fetchUsers();
+    } catch (err) {
+      setBulkMsg(err.response?.data?.detail || "Bulk assignment failed");
+    } finally { setBulkSaving(false); }
+  };
+
+  const pendingCount = users.filter(isPending).length;
 
   return (
     <DashboardLayout title="User Management">
@@ -148,25 +208,107 @@ export default function UserManagement() {
         </div>
       )}
 
-      <div className="space-y-4 max-w-7xl">
+      <div className="space-y-4 max-w-7xl mx-auto">
+        {/* Tabs */}
+        <div className="flex items-center gap-1 border-b border-[#161A1A]">
+          <button
+            data-testid="users-tab-all"
+            onClick={() => setTab("all")}
+            className={`px-4 py-2 text-sm font-semibold transition-all relative ${tab === "all" ? "text-white" : "text-slate-500 hover:text-slate-300"}`}
+          >
+            <span className="flex items-center gap-2"><UsersIcon size={13} /> All Users <span className="text-[10px] text-slate-500 ml-1">({users.length})</span></span>
+            {tab === "all" && <span className="absolute left-0 right-0 -bottom-px h-0.5 bg-teal-400" />}
+          </button>
+          <button
+            data-testid="users-tab-pending"
+            onClick={() => setTab("pending")}
+            className={`px-4 py-2 text-sm font-semibold transition-all relative ${tab === "pending" ? "text-white" : "text-slate-500 hover:text-slate-300"}`}
+          >
+            <span className="flex items-center gap-2">
+              <UserPlus size={13} /> Pending Approval
+              {pendingCount > 0 && <span className="text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded-full px-2 py-0.5 ml-1 font-bold">{pendingCount}</span>}
+            </span>
+            {tab === "pending" && <span className="absolute left-0 right-0 -bottom-px h-0.5 bg-teal-400" />}
+          </button>
+        </div>
+
         <input data-testid="user-search" placeholder="Search users..." value={search} onChange={e => setSearch(e.target.value)}
           className="bg-[#0C0C0C] border border-[#161A1A] rounded-lg text-sm text-white px-4 py-2.5 w-64 focus:outline-none focus:ring-1 focus:ring-teal-500 placeholder-slate-600" />
+
+        {/* Bulk-assign bar (pending tab only) */}
+        {tab === "pending" && visible.length > 0 && (
+          <div data-testid="bulk-bar" className="bg-[#0C0C0C] border border-teal-500/20 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center gap-3">
+            <div className="flex items-center gap-3 flex-shrink-0">
+              <span className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold">Bulk assign</span>
+              <span data-testid="bulk-selected-count" className="text-sm text-white font-mono">{selectedIds.size} selected</span>
+            </div>
+            <div className="flex items-center gap-2 flex-1">
+              {ASSIGNABLE_ROLES.map(r => (
+                <label key={r} className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid={`bulk-role-${r}`}
+                    checked={bulkRoles.includes(r)}
+                    onChange={() => toggleBulkRole(r)}
+                    className="accent-teal-500 w-3.5 h-3.5"
+                  />
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase border ${ROLE_BADGE[r]}`}>{ROLE_LABELS[r]}</span>
+                </label>
+              ))}
+            </div>
+            <button
+              data-testid="bulk-assign-submit"
+              onClick={bulkAssign}
+              disabled={bulkSaving || selectedIds.size === 0 || bulkRoles.length === 0}
+              className="bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold px-4 py-2 rounded-lg flex items-center gap-1.5 disabled:opacity-40 transition-all"
+            >
+              <Check size={12} weight="bold" /> {bulkSaving ? "Assigning..." : "Apply to selected"}
+            </button>
+          </div>
+        )}
+        {bulkMsg && (
+          <div data-testid="bulk-msg" className={`text-sm rounded-lg px-3 py-2 ${bulkMsg.startsWith("Assigned") ? "bg-emerald-500/10 text-emerald-300 border border-emerald-500/20" : "bg-red-500/10 text-red-300 border border-red-500/20"}`}>
+            {bulkMsg}
+          </div>
+        )}
 
         <div className="bg-[#0C0C0C] border border-[#161A1A] rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full" data-testid="users-table">
               <thead>
                 <tr className="border-b border-[#161A1A]">
+                  {tab === "pending" && (
+                    <th className="text-[10px] font-semibold p-4 text-left w-10">
+                      <input
+                        type="checkbox"
+                        data-testid="bulk-select-all"
+                        checked={allSelected}
+                        onChange={toggleAll}
+                        className="accent-teal-500 w-4 h-4"
+                      />
+                    </th>
+                  )}
                   {["Name", "Email", "Roles", "Status", "Tasks", "Rejected", "Actions"].map(h => (
                     <th key={h} className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold p-4 text-left">{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {loading ? <tr><td colSpan={7} className="p-8 text-center text-slate-500">Loading...</td></tr> :
-                 filtered.length === 0 ? <tr><td colSpan={7} className="p-8 text-center text-slate-600">No users found</td></tr> :
-                  filtered.map((u) => (
+                {loading ? <tr><td colSpan={tab === "pending" ? 8 : 7} className="p-8 text-center text-slate-500">Loading...</td></tr> :
+                 visible.length === 0 ? <tr><td colSpan={tab === "pending" ? 8 : 7} className="p-8 text-center text-slate-600">{tab === "pending" ? "No users awaiting approval." : "No users found"}</td></tr> :
+                  visible.map((u) => (
                     <tr key={u._id} className="border-b border-[#161A1A]/50 hover:bg-white/[0.02] transition-colors text-sm text-white" data-testid={`user-row-${u._id}`}>
+                      {tab === "pending" && (
+                        <td className="p-4">
+                          <input
+                            type="checkbox"
+                            data-testid={`bulk-select-${u._id}`}
+                            checked={selectedIds.has(u._id)}
+                            onChange={() => toggleOne(u._id)}
+                            className="accent-teal-500 w-4 h-4"
+                          />
+                        </td>
+                      )}
                       <td className="p-4"><div className="flex items-center gap-2.5"><UserCircle size={18} className="text-slate-500" />{u.name}</div></td>
                       <td className="p-4 text-slate-400 text-xs">{u.email}</td>
                       <td className="p-4"><RoleMultiSelect user={u} onChange={fetchUsers} /></td>

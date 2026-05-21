@@ -175,10 +175,21 @@ export default function QRReviewQueue() {
                   <div className="border-t border-[#161A1A] p-5 space-y-4 animate-in">
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                       <div>
-                        <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-2">Video Preview</p>
+                        <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-2">Trimmed Clip</p>
                         <div className="aspect-video bg-black rounded-lg overflow-hidden">
-                          <iframe src={`https://www.youtube.com/embed/${task.video_id}?start=${Math.floor(task.trim_start || 0)}`}
-                            className="w-full h-full" allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen title="Review" />
+                          {task.trimmed_path ? (
+                            <video
+                              data-testid={`qr-trim-player-${task.id}`}
+                              controls
+                              preload="metadata"
+                              className="w-full h-full object-contain bg-black"
+                              src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?v=${encodeURIComponent(task.trimmed_path || task.id)}`}
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-slate-500 text-xs">
+                              No cached clip on disk for this task.
+                            </div>
+                          )}
                         </div>
                         <div className="mt-2 flex gap-4 text-[10px] text-slate-500 flex-wrap">
                           <span>Trim: {task.trim_start}s - {task.trim_end}s</span>
@@ -247,8 +258,28 @@ export default function QRReviewQueue() {
                           </select>
                         </div>
 
-                        {task.drive_link && <div><p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-1">Drive Link</p>
-                          <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-sm text-teal-400 hover:underline">{task.drive_link}</a></div>}
+                        {(task.youtube_url || task.video_id) && (
+                          <div>
+                            <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-1">YouTube source</p>
+                            <a
+                              data-testid={`qr-youtube-link-${task.id}`}
+                              href={task.youtube_url || `https://www.youtube.com/watch?v=${task.video_id}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-sm text-teal-400 hover:underline break-all"
+                            >
+                              {task.youtube_url || `https://www.youtube.com/watch?v=${task.video_id}`}
+                            </a>
+                          </div>
+                        )}
+                        {task.drive_link && (
+                          <p className="text-[10px] text-slate-600 truncate">
+                            Drive copy:{" "}
+                            <a href={task.drive_link} target="_blank" rel="noreferrer" className="text-slate-400 hover:text-teal-400 underline-offset-2 hover:underline">
+                              open in Drive
+                            </a>
+                          </p>
+                        )}
                       </div>
                     </div>
 
