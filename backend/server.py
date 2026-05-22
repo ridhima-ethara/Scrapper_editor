@@ -1656,6 +1656,92 @@ async def export_data(body: ExportRequest, user=Depends(admin_dep)):
     return StreamingResponse(output, media_type=media_type, headers={"Content-Disposition": f"attachment; filename={filename}"})
 
 
+@api_router.get("/export/candidate-videos")
+async def export_candidate_videos(
+    limit: int = 50,
+    user=Depends(admin_dep),
+):
+    """Export currently-discovered candidate videos as Excel.
+
+    Round-robin samples across (category, subcategory) pairs so every available
+    subcategory gets representation. All listed videos have already passed the
+    discovery constraints (1080p/720p, 16:9, 48 kHz audio, 30s-2h, not live).
+    """
+    import io
+    from collections import defaultdict
+    import pandas as pd
+
+    target = max(1, min(int(limit), 500))
+
+    cands = await db.candidate_videos.find(
+        {"status": {"$in": ["NEW", "IN_REVIEW", "APPROVED"]}},
+        {"_id": 0},
+    ).sort("created_at", -1).to_list(5000)
+
+    if not cands:
+        raise HTTPException(status_code=404, detail="No candidate videos discovered yet")
+
+    buckets = defaultdict(list)
+    for v in cands:
+        buckets[(v.get("category"), v.get("subcategory"))].append(v)
+
+    picked = []
+    pair_keys = sorted(buckets.keys())
+    while len(picked) < target:
+        progress = False
+        for k in pair_keys:
+            if len(picked) >= target:
+                break
+            if buckets[k]:
+                picked.append(buckets[k].pop(0))
+                progress = True
+        if not progress:
+            break
+
+    rows = [{
+        "Category": v.get("category"),
+        "Subcategory": v.get("subcategory"),
+        "Subcategory Description": v.get("description"),
+        "Title": v.get("title"),
+        "Channel": v.get("channel_name"),
+        "YouTube URL": v.get("youtube_url"),
+        "Video ID": v.get("video_id"),
+        "Duration (sec)": v.get("duration"),
+        "Resolution": v.get("resolution"),
+        "FPS": v.get("fps"),
+        "Audio Sample Rate (Hz)": v.get("audio_sample_rate"),
+        "Aspect Ratio": v.get("aspect_ratio"),
+        "Status": v.get("status"),
+        "Discovered At": v.get("created_at"),
+        "Search Query": v.get("search_query"),
+    } for v in picked]
+
+    df = pd.DataFrame(rows).sort_values(by=["Category", "Subcategory", "Channel"], kind="stable")
+    summary_df = df.groupby(["Category", "Subcategory"]).size().reset_index(name="Count")
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="YouTube Links", index=False)
+        summary_df.to_excel(writer, sheet_name="Coverage Summary", index=False)
+        for sheet_name, frame in [("YouTube Links", df), ("Coverage Summary", summary_df)]:
+            ws = writer.sheets[sheet_name]
+            for i, col in enumerate(frame.columns, 1):
+                max_len = max([len(str(col))] + [len(str(v)) for v in frame[col].head(200).tolist()])
+                ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = min(max_len + 2, 60)
+    output.seek(0)
+
+    filename = f"youtube_candidates_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.xlsx"
+    await log_audit(
+        user["_id"], user["email"], "CANDIDATE_EXPORT",
+        f"Exported {len(rows)} candidate links across {summary_df.shape[0]} (cat,sub) pairs",
+    )
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
 # ══════════════════════════════════════════════════════
 #  AUDIT LOGS
 # ══════════════════════════════════════════════════════

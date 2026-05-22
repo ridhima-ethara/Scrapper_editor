@@ -1,0 +1,138 @@
+<analysis><analysis>
+**original_problem_statement**: Create an end-to-end AI Video Curation, Annotation, QC & Dataset Management Platform based on a provided PRD. Core features include a role-based system (Admin, Tasker, Quality Reviewer), automated YouTube video discovery, an integrated video trimming workspace with metadata logging, Google Drive upload for trimmed clips and JSON metadata, prompt validation with grammar linting, and a notification system. 
+
+PRODUCT REQUIREMENTS: React + FastAPI + MongoDB platform. Automated YT discovery using  (with cookie bypass). Precise local video trimming using  enforcing 48kHz audio. Seamless background upload to a Google Shared Drive with public viewing access. Multi-role assignment and Role-based dashboards.
+
+**User's preferred language**: English (INSTRUCT next agent: Respond in English only)
+
+**what currently exists?**: A highly robust, production-hardened React + FastAPI + MongoDB platform. The application features multi-role accounts (Admin, Tasker, QR), live notifications, and responsive Dashboards. The backend possesses self-healing mechanisms to auto-install missing  /  binaries, dynamic path resolvers, and OOM-protected subprocesses. Task submission is non-blocking (Drive uploads happen in the background). Prompt QC relies on the official LanguageTool HTTP API. Sourcing logic employs strict text-heuristics and technical validations.
+
+**Last working item**:
+- **Last item agent was working**: Triaging and executing fixes from a Code Quality Report. The agent fixed critical React hook dependency warnings, array-index-as-key bugs, empty catch blocks, and inline object memoization. The agent also investigated flagged Python  vulnerabilities and confirmed them as false positives (the code uses the safe ).
+- **Status**: USER VERIFICATION PENDING
+- **Agent Testing Done**: Y
+- **Which testing method agent to use?**: backend manual testing by bash/python -c / Frontend ESLint checks
+- **User Testing Done**: N
+
+**All Pending/In progress Issue list**:
+None. All reported bugs, production crashes, and requested features were successfully implemented and tested during this session.
+
+**In progress Task List**:
+None.
+
+**Upcoming and Future Tasks**:
+- Task 1: Add a visual breakdown of categories to the Admin dashboard to instantly see which categories are well-covered. (P1)
+- Task 2: Add weekly/monthly filters for performance metrics to gamify the workflow and boost productivity. (P2)
+- Task 3: Add an A/B compare button in the QR review UI that flips between the trimmed clip and the original YouTube source at the same timestamp. (Enhancement - P2)
+- Task 4: Add a one-click Export dataset to CSV button on the Admin dashboard that pulls and merges all metadata JSONs from Drive. (Enhancement - P2)
+- Task 5: Add a Retry Drive upload widget/button for tasks stuck in pending/failed background uploads. (Enhancement - P2)
+
+**Completed work in this session**:
+- Replaced hard-gate Relevance Check logic on task submission. (DONE)
+- Replaced non-functional local  with the official LanguageTool HTTP API. (DONE)
+- Enforced mandatory 48kHz audio resampling via FFmpeg and verified via  on submission. (DONE)
+- Implemented Multi-Role system allowing users to have multiple roles and switch dashboards. (DONE)
+- Created Notification system (bell icon, dropdown) for task status changes and re-assignments. (DONE)
+- Added Send to Self (SBQ) action for QR Reviewers, alongside inline prompt-editing capabilities. (DONE)
+- Overhauled QR Review UI to play the cached trimmed video instead of a YouTube iframe. (DONE)
+- Implemented background uploading of videos and Metadata JSON backups to Google Drive. (DONE)
+- Made all Google Drive uploads default to public access (anyone with link = reader). (DONE)
+- Overhauled yt-dlp cookie health check to be non-destructive, with fallback-to-no-cookies logic. (DONE)
+- Added self-healing startup routines to auto-install missing  and  binaries. (DONE)
+- Refactored backend subprocesses with dynamic binary path resolution, OOM limits, and timeouts to fix production crashes. (DONE)
+- Addressed Code Review Triage bugs (React keys, empty catch blocks, memoization). (DONE)
+
+**Earlier issues found/mentioned but not fixed**:
+- Issue 1: ESLint Warning in . 
+  - **Debug checklist**: .
+  - **Why to solve this issue and what will be achieved with this?**: Resolves terminal compiler warnings. However, the previous agent deliberately left this as adding it causes an infinite re-mount loop of the polling effect. Proceed with caution if modifying.
+  - **Should Test frontend/backend/both after fix**: Frontend
+  - **Is recurring issue?**: Y
+
+**Known issue recurrence from previous fork**:
+- Issue recurrence in previous fork: Missing  and  binaries upon container resets.
+- Recurrence count: 3
+- Status: RESOLVED (The agent added  and  on backend startup, plus dynamic path resolvers via ).
+
+**Code Architecture**:
+
+
+**Key Technical Concepts**:
+Frontend: React, TailwindCSS, context API (Role switching).
+Backend: FastAPI, MongoDB (Motor), Background Tasks (non-blocking submit).
+Video Processing:  (dynamic path),  (enforcing 48kHz, dynamic path), subprocess timeout handling.
+Storage: Google Drive API (Service Account, Shared Drive, Public permissions, JSON metadata backup).
+
+**key DB schema**:
+- : {email, roles (array), role (active), ...}
+- : {status, step, prompt, drive_link, drive_file_id, linter_result, qr_reviewer_id, ...}
+- : {user_id, kind, title, message, read, ...}
+- : {key, value} (youtube_cookies, drive config)
+
+**changes in tech stack**:
+- Completely removed  (Java dependency issue) and replaced it with asynchronous  calls to the LanguageTool Public HTTP API.
+
+**All files of reference**:
+-  (Heavily modified; manages auth, routes, and startup self-healing)
+-  (Heavily modified; handles non-blocking Drive uploads and hardened subprocesses)
+-  (Created this session for LanguageTool API)
+-  (Modified for multi-role handling)
+-  (NotificationsBell, ProfileMenu, Topbar)
+-  (Modified to show trimmed video & inline edits)
+
+**Areas that need refactoring**:
+ is massively bloated (>2000 lines). It urgently needs routing splits (separating auth, task, admin, qr, and cron endpoints into dedicated routers) for better maintainability.
+
+**key api endpoints**:
+- : Submits tasks; runs Drive video+JSON uploads in the background (Non-blocking).
+- : Retrieves user notifications.
+- : Re-issues JWT for active dashboard switching.
+- : Exposes installation status of ffmpeg, yt-dlp, drive, and cookies.
+
+**Critical Info for New Agent**:
+1. **PRODUCTION ENVIRONMENT EXISTS**: The app is live at . You CANNOT access or directly alter production. Code changes must be made in preview and the user must redeploy. Do not proactively mention deployment processes unless requested.
+2. **Missing Binaries**:  and  binaries tend to vanish on production container resets. The codebase now handles this dynamically ( and startup installation functions). **Do not hardcode  or  anywhere.**
+3. **Non-Blocking Submits**: Task submissions now immediately return success while the Drive uploads happen in background tasks to prevent HTTP timeouts.
+4. **Code Quality**: Ensure any newly written React hooks include comprehensive dependency arrays, use stable keys instead of array indices, and do not use inline arrays/objects in context providers.
+
+**documents and test reports created in this job**:
+- 
+- 
+
+**Last 10 User Messages and any pending HUMAN messages**:
+1. *User*: Requested prompt relevance logic fix and wiping the test DB. (Completed)
+2. *User*: Reported  failing to detect grammar. (Completed - switched to HTTP API)
+3. *User*: Pointed out relevance block was still showing up. (Completed - removed relevance hard-gate entirely).
+4. *User*: Demanded 48kHz audio requirement be strictly enforced. (Completed - added to FFmpeg logic + submission check).
+5. *User*: Requested QR review search, multi-role assignment for users, and ability to edit tasks directly in QR review. (Completed)
+6. *User*: Noted prompt edits bypass QC checks, trim message misaligned, UI needs clickable cards, login page needs polish. (Completed)
+7. *User*: Requested Send to self (SBQ) for QR, dashboard alignment fixes, button renaming, profile dropdown, and a Notification system. (Completed)
+8. *User*: Requested QR Review screen play the trimmed video instead of YT iframe, and a Pending users tab for bulk assignments. (Completed)
+9. *User*: Requested backup JSON metadata files be sent to Drive, and all Drive files made publicly accessible. (Completed)
+10. *User*: Reported Production crashing (OOM, container sleep, yt-dlp path missing) and submitted a Code Quality Review. (Agent applied non-blocking patterns, auto-installers, dynamic binary locators, and triaged code review issues. *Verification Pending*)
+
+**Project Health Check**:
+- Broken: None
+- Mocked: None
+
+**3rd Party Integrations**:
+- Google Drive API (File uploads) — requires User Service Account JSON
+- YouTube () — requires User YouTube  
+- LanguageTool Public API — Used via standard async HTTP request, no keys currently required.
+
+**Testing status**:
+- Testing agent used after significant changes: NO (The agent relied on executing python tests/bash commands directly).
+- Troubleshoot agent used after agent stuck in loop: NO
+- Test files created: 
+- Known regressions: None
+
+**Credentials to test flow**:
+Available in .
+
+**What agent forgot to execute**:
+The agent successfully executed all explicit requirements from the last interactions. No forgotten items from the immediate history.
+
+**Debugging checklist for current issue**
+    Issue: No active bugs. If further UI warnings pop up:
+    Frontend files to check:  (Line 169  missing  dependency - intentionally left by previous agent, review if touching this file).
+</analysis></analysis>
