@@ -26,7 +26,9 @@ export default function Submissions() {
       document.body.appendChild(link);
       link.click();
       link.remove();
-    } catch {}
+    } catch (err) {
+      console.error("Export failed:", err);
+    }
     setExporting(false);
   };
 
@@ -99,7 +101,7 @@ export default function Submissions() {
                   <tr><td colSpan={6} className="p-8 text-center text-slate-600">No items found</td></tr>
                 ) : (
                   items.map((item, i) => (
-                    <tr key={i} className="border-b border-[#161A1A]/50 hover:bg-white/[0.02] transition-colors text-sm text-white">
+                    <tr key={item.id || item.video_id || `sub-${i}`} className="border-b border-[#161A1A]/50 hover:bg-white/[0.02] transition-colors text-sm text-white">
                       {tab === "BLACKLISTED" ? (
                         <>
                           <td className="p-4">{item.title || item.video_id}</td>

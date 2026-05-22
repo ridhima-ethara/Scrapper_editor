@@ -67,7 +67,9 @@ export default function SettingsPage() {
       await api.delete("/cookies");
       setMsg({ type: "success", text: "Cookies removed" });
       fetchStatus();
-    } catch {}
+    } catch (err) {
+      setMsg({ type: "error", text: err.response?.data?.detail || "Failed to remove cookies" });
+    }
   };
 
   const handleFileUpload = (e) => {

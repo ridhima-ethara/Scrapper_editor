@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from "react";
 import axios from "axios";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -38,15 +38,22 @@ export function AuthProvider({ children }) {
     setUser(false);
   };
 
-  const switchRole = async (role) => {
+  const switchRole = useCallback(async (role) => {
     const { data } = await axios.post(`${API}/auth/switch-role`, { role }, { withCredentials: true });
     // Refresh /auth/me so user.role reflects the new active role everywhere.
     await checkAuth();
     return data;
-  };
+  }, [checkAuth]);
+
+  // Stabilise the context value so consumers don't re-render on every
+  // AuthProvider re-render (only when `user` or `loading` actually change).
+  const value = useMemo(
+    () => ({ user, loading, login, register, logout, checkAuth, switchRole }),
+    [user, loading, checkAuth, switchRole],
+  );
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, checkAuth, switchRole }}>
+    <AuthContext.Provider value={value}>
       {children}
     </AuthContext.Provider>
   );

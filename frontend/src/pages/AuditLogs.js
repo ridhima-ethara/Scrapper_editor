@@ -31,7 +31,7 @@ export default function AuditLogs() {
                 <tr><td colSpan={4} className="p-6 text-center text-[#475569]">No audit logs yet</td></tr>
               ) : (
                 logs.map((log, i) => (
-                  <tr key={i} className="border-b border-[#1A2222]/50 hover:bg-[#141414] transition-colors text-sm text-[#F8FAFC]">
+                  <tr key={log.id || `${log.timestamp}-${i}`} className="border-b border-[#1A2222]/50 hover:bg-[#141414] transition-colors text-sm text-[#F8FAFC]">
                     <td className="p-3 font-mono text-xs text-[#94A3B8] whitespace-nowrap">
                       {new Date(log.timestamp).toLocaleString()}
                     </td>

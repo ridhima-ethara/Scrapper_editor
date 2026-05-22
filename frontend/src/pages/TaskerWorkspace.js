@@ -159,7 +159,10 @@ export default function TaskerWorkspace() {
           if (data.download_status === "completed" || data.download_status === "failed") {
             loadTask(task.id);
           }
-        } catch {}
+        } catch (err) {
+          // Polling errors are recoverable — surface to dev tools but don't disrupt the UI.
+          console.warn("drive-status poll failed:", err.message);
+        }
       }, 3000);
       return () => clearInterval(interval);
     }

@@ -21,6 +21,12 @@ import QRReviewQueue from "@/pages/QRReviewQueue";
 import BypassQueue from "@/pages/BypassQueue";
 import SettingsPage from "@/pages/SettingsPage";
 
+// Role lists hoisted to module scope so React sees stable references and
+// doesn't tear down/remount ProtectedRoute on every parent render.
+const ADMIN_ONLY = ["admin"];
+const ADMIN_TASKER = ["admin", "tasker"];
+const ADMIN_QR = ["admin", "qr"];
+
 function ProtectedRoute({ children, allowedRoles }) {
   const { user, loading } = useAuth();
   if (loading) return (
@@ -52,22 +58,22 @@ function App() {
           <Route path="/" element={<ProtectedRoute><DashboardRouter /></ProtectedRoute>} />
 
           {/* Admin routes */}
-          <Route path="/users" element={<ProtectedRoute allowedRoles={["admin"]}><UserManagement /></ProtectedRoute>} />
-          <Route path="/discovery" element={<ProtectedRoute allowedRoles={["admin"]}><VideoDiscovery /></ProtectedRoute>} />
-          <Route path="/submissions" element={<ProtectedRoute allowedRoles={["admin"]}><Submissions /></ProtectedRoute>} />
-          <Route path="/audit" element={<ProtectedRoute allowedRoles={["admin"]}><AuditLogs /></ProtectedRoute>} />
-          <Route path="/settings" element={<ProtectedRoute allowedRoles={["admin"]}><SettingsPage /></ProtectedRoute>} />
+          <Route path="/users" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><UserManagement /></ProtectedRoute>} />
+          <Route path="/discovery" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><VideoDiscovery /></ProtectedRoute>} />
+          <Route path="/submissions" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><Submissions /></ProtectedRoute>} />
+          <Route path="/audit" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><AuditLogs /></ProtectedRoute>} />
+          <Route path="/settings" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><SettingsPage /></ProtectedRoute>} />
 
           {/* Tasker routes */}
-          <Route path="/workspace" element={<ProtectedRoute allowedRoles={["admin", "tasker"]}><TaskerWorkspace /></ProtectedRoute>} />
-          <Route path="/my-tasks" element={<ProtectedRoute allowedRoles={["admin", "tasker"]}><MyTasks /></ProtectedRoute>} />
+          <Route path="/workspace" element={<ProtectedRoute allowedRoles={ADMIN_TASKER}><TaskerWorkspace /></ProtectedRoute>} />
+          <Route path="/my-tasks" element={<ProtectedRoute allowedRoles={ADMIN_TASKER}><MyTasks /></ProtectedRoute>} />
 
           {/* QR routes */}
-          <Route path="/review-queue" element={<ProtectedRoute allowedRoles={["admin", "qr"]}><QRReviewQueue /></ProtectedRoute>} />
-          <Route path="/bypass-queue" element={<ProtectedRoute allowedRoles={["admin", "qr"]}><BypassQueue /></ProtectedRoute>} />
+          <Route path="/review-queue" element={<ProtectedRoute allowedRoles={ADMIN_QR}><QRReviewQueue /></ProtectedRoute>} />
+          <Route path="/bypass-queue" element={<ProtectedRoute allowedRoles={ADMIN_QR}><BypassQueue /></ProtectedRoute>} />
 
           {/* Shared */}
-          <Route path="/analytics" element={<ProtectedRoute allowedRoles={["admin", "qr"]}><Analytics /></ProtectedRoute>} />
+          <Route path="/analytics" element={<ProtectedRoute allowedRoles={ADMIN_QR}><Analytics /></ProtectedRoute>} />
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

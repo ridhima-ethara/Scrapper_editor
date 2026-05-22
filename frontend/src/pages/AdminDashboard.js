@@ -50,7 +50,7 @@ export default function AdminDashboard() {
 
   const toggleCron = async (action) => {
     setCronLoading(true);
-    try { await api.post(`/cron/${action}`); fetchMetrics(); } catch {}
+    try { await api.post(`/cron/${action}`); fetchMetrics(); } catch (err) { console.error(`cron ${action} failed:`, err); }
     setCronLoading(false);
   };
 
@@ -176,7 +176,7 @@ function MetricDetail({ type, um, dm, pm }) {
     return (
       <div className="space-y-2">
         {data.slice(0, 10).map((u, i) => (
-          <div key={i} className="flex items-center justify-between py-2 border-b border-[#151919] last:border-0">
+          <div key={u._id || u.email || `user-${i}`} className="flex items-center justify-between py-2 border-b border-[#151919] last:border-0">
             <div>
               <p className="text-sm text-white font-medium">{u.name}</p>
               <p className="text-xs text-slate-500">{u.email}</p>
@@ -191,7 +191,7 @@ function MetricDetail({ type, um, dm, pm }) {
   return (
     <div className="space-y-2">
       {data.slice(0, 10).map((item, i) => (
-        <div key={i} className="py-2 border-b border-[#151919] last:border-0">
+        <div key={item.id || item.video_id || `item-${i}`} className="py-2 border-b border-[#151919] last:border-0">
           <p className="text-sm text-white">{item.title || item.video_id || item.id?.slice(0, 12) || "Item"}</p>
           <p className="text-xs text-slate-500">{item.category ? `${item.category}/${item.subcategory}` : item.reason || ""}</p>
         </div>
