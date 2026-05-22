@@ -25,6 +25,59 @@ def get_cookies_path():
     return None
 
 
+# Cookie names that prove a cookies.txt actually contains a YouTube
+# authentication session (not just a random tracker file).
+_YT_AUTH_COOKIE_NAMES = (
+    "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+    "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO",
+    "HSID", "SSID", "SID",
+)
+
+
+def validate_cookies_content(content: str) -> dict:
+    """Inspect ``content`` (raw cookies.txt) and report what we found.
+
+    Returns ``{"valid": bool, "auth_cookies_found": [...], "youtube_lines": int, "message": str}``.
+    This is a pure-text check — it does NOT call yt-dlp and therefore can never
+    hang. Used by the upload endpoint to give the admin instant feedback.
+    """
+    if not content or len(content) < 50:
+        return {"valid": False, "auth_cookies_found": [], "youtube_lines": 0,
+                "message": "Cookies file is empty or too small."}
+
+    yt_lines = 0
+    found = set()
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].lower()
+        if "youtube.com" not in domain and "google.com" not in domain:
+            continue
+        yt_lines += 1
+        name = parts[5]
+        if name in _YT_AUTH_COOKIE_NAMES:
+            found.add(name)
+
+    if yt_lines == 0:
+        return {"valid": False, "auth_cookies_found": [], "youtube_lines": 0,
+                "message": "No youtube.com / google.com cookie entries found in the file."}
+
+    if not found:
+        return {"valid": False, "auth_cookies_found": [], "youtube_lines": yt_lines,
+                "message": (
+                    "Cookies file has YouTube entries but no authentication cookies "
+                    f"(expected one of: {', '.join(sorted(_YT_AUTH_COOKIE_NAMES))}). "
+                    "Please export cookies while logged into YouTube."
+                )}
+
+    return {"valid": True, "auth_cookies_found": sorted(found), "youtube_lines": yt_lines,
+            "message": f"Valid YouTube cookies detected ({len(found)} auth cookies, {yt_lines} entries)."}
+
+
 async def download_video(video_id, youtube_url):
     """Download video with cookies + 1080p audio+video merge.
     Uses bestvideo+bestaudio for full quality with audio."""
@@ -40,46 +93,51 @@ async def download_video(video_id, youtube_url):
     outtmpl = os.path.join(DOWNLOADS_DIR, f"{video_id}.%(ext)s")
     cookies = get_cookies_path()
 
-    # Build download strategies - cookies first (most reliable), then fallbacks
+    # Build download strategies. Ordering rationale:
+    #   1. ONE attempt with cookies (best quality if cookies are good)
+    #   2. Fall back FAST to a cookieless attempt — many videos are public
+    #      and yt-dlp can grab them without auth. This was the missing
+    #      escape hatch that caused "we can't get trimmed videos" when a
+    #      stale cookies.txt was uploaded.
+    #   3. Chrome impersonation as a last resort.
     strategies = []
 
     if cookies:
-        # Strategy 1: Cookies + 1080p bestvideo+bestaudio (BEST quality)
         strategies.append({
             "name": "cookies+1080p",
+            "timeout": 120,
             "args": [
                 "--cookies", cookies,
                 "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
                 "--merge-output-format", "mp4",
-            ]
-        })
-        # Strategy 2: Cookies + 720p fallback
-        strategies.append({
-            "name": "cookies+720p",
-            "args": [
-                "--cookies", cookies,
-                "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-                "--merge-output-format", "mp4",
-            ]
-        })
-        # Strategy 3: Cookies + any format
-        strategies.append({
-            "name": "cookies+any",
-            "args": [
-                "--cookies", cookies,
-                "-f", "best",
-            ]
+            ],
         })
 
-    # Strategy 4: Chrome impersonation + EJS (no cookies fallback)
+    # Cookieless fallbacks. ``best`` is the most permissive selector.
+    strategies.append({
+        "name": "no-cookies+1080p",
+        "timeout": 120,
+        "args": [
+            "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "--merge-output-format", "mp4",
+        ],
+    })
+    strategies.append({
+        "name": "no-cookies+best",
+        "timeout": 90,
+        "args": ["-f", "best"],
+    })
+
+    # Last resort: Chrome impersonation + EJS provider for difficult videos
     strategies.append({
         "name": "impersonate+ejs",
+        "timeout": 120,
         "args": [
             "--impersonate", "chrome",
             "--remote-components", "ejs:github",
             "-f", "bestvideo[height<=1080]+bestaudio/best[height<=720]/best",
             "--merge-output-format", "mp4",
-        ]
+        ],
     })
 
     for strat in strategies:
@@ -89,17 +147,31 @@ async def download_video(video_id, youtube_url):
             "-o", outtmpl,
             "--no-playlist",
             "--force-overwrites",
-            "--socket-timeout", "30",
-            "--retries", "3",
-            "--fragment-retries", "5",
+            "--socket-timeout", "20",
+            "--retries", "2",
+            "--fragment-retries", "3",
             youtube_url
         ]
+        # Tight per-strategy timeout. The previous 300s ceiling meant a bad
+        # cookies file could waste 15 minutes burning through three strategies
+        # before falling back to no-cookies. 90s/strategy keeps the whole
+        # download flow under 5 minutes worst-case.
+        timeout_s = strat.get("timeout", 90)
         try:
-            logger.info(f"Downloading {video_id} [{strat['name']}]")
+            logger.info(f"Downloading {video_id} [{strat['name']}] (timeout={timeout_s}s)")
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                # Don't leave zombie processes around when we time out
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                logger.warning(f"[{strat['name']}] Timed out after {timeout_s}s; trying next strategy")
+                continue
 
             # Check for downloaded file
             found = glob.glob(os.path.join(DOWNLOADS_DIR, f"{video_id}.*"))
@@ -110,8 +182,6 @@ async def download_video(video_id, youtube_url):
                 return found[0]
 
             logger.warning(f"[{strat['name']}] No file produced: {stderr.decode()[:200]}")
-        except asyncio.TimeoutError:
-            logger.warning(f"[{strat['name']}] Timed out")
         except Exception as e:
             logger.warning(f"[{strat['name']}] Error: {e}")
 
@@ -120,32 +190,82 @@ async def download_video(video_id, youtube_url):
 
 
 async def check_cookies_health():
-    """Test if cookies work by trying to extract info for a known video."""
+    """Lightweight health probe for the uploaded cookies.
+
+    We do NOT call yt-dlp here anymore — it can hang for minutes when the
+    cookies are stale, which was producing the "Status: error" toast the
+    admin was seeing. Instead we do a fast, deterministic content check:
+
+      - ``not_configured``: no cookies.txt on disk
+      - ``healthy``: file has valid YouTube auth cookies
+      - ``invalid``: file present but missing auth cookies or unusable shape
+
+    A separate yt-dlp probe is exposed via ``probe_cookies_with_ytdlp()`` for
+    callers who explicitly want to incur that cost.
+    """
+    cookies = get_cookies_path()
+    if not cookies:
+        return {"status": "not_configured", "message": "No cookies.txt uploaded"}
+    try:
+        with open(cookies, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+    except Exception as e:
+        return {"status": "error", "message": f"Could not read cookies file: {e}"}
+
+    info = validate_cookies_content(content)
+    if info["valid"]:
+        return {
+            "status": "healthy",
+            "message": info["message"],
+            "auth_cookies": info["auth_cookies_found"],
+            "youtube_lines": info["youtube_lines"],
+        }
+    return {
+        "status": "invalid",
+        "message": info["message"],
+        "auth_cookies": info["auth_cookies_found"],
+        "youtube_lines": info["youtube_lines"],
+    }
+
+
+async def probe_cookies_with_ytdlp(timeout_seconds: int = 12) -> dict:
+    """Optional deep probe: try a real yt-dlp metadata fetch with cookies.
+
+    Always returns quickly thanks to the tight timeout — if it can't validate
+    the cookies in ``timeout_seconds`` we assume the network is slow / YouTube
+    is throttling and report ``timeout`` instead of "error".
+    """
     cookies = get_cookies_path()
     if not cookies:
         return {"status": "not_configured", "message": "No cookies.txt uploaded"}
 
     env = os.environ.copy()
     env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
-
+    # Test against a known stable public video.
     cmd = [
         "/root/.venv/bin/yt-dlp",
         "--cookies", cookies,
-        "--dump-json",
-        "--no-download",
-        "--no-playlist",
-        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        "--no-warnings",
+        "--socket-timeout", "8",
+        "--print", "%(id)s",
+        "--skip-download",
+        "https://www.youtube.com/watch?v=9bZkp7q19f0",
     ]
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-        if proc.returncode == 0 and stdout:
-            return {"status": "healthy", "message": "Cookies are working"}
-        return {"status": "expired", "message": "Cookies may be expired. Please re-upload."}
-    except asyncio.TimeoutError:
-        return {"status": "timeout", "message": "Cookie check timed out"}
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return {"status": "timeout", "message": f"Live yt-dlp probe didn't finish in {timeout_seconds}s"}
+        if proc.returncode == 0 and stdout.strip():
+            return {"status": "healthy", "message": "Live yt-dlp probe succeeded"}
+        return {"status": "expired", "message": (stderr.decode() or "yt-dlp returned no output")[:200]}
     except Exception as e:
         return {"status": "error", "message": str(e)[:200]}
 

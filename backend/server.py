@@ -1678,10 +1678,12 @@ async def upload_cookies(request: Request, user=Depends(admin_dep)):
     if not content or len(content) < 50:
         raise HTTPException(status_code=400, detail="Invalid cookies content. Must be Netscape format cookies.txt")
 
-    # Validate format
-    lines = content.strip().split('\n')
-    if not any(line.startswith('#') or '.youtube.com' in line for line in lines[:10]):
-        raise HTTPException(status_code=400, detail="Invalid format. Must be Netscape HTTP Cookie format with YouTube cookies.")
+    # Defensive validation BEFORE writing the file — reject obviously broken
+    # uploads so a stale file can't keep silently breaking yt-dlp downloads.
+    from drive_utils import validate_cookies_content
+    info = validate_cookies_content(content)
+    if not info["valid"]:
+        raise HTTPException(status_code=400, detail=info["message"])
 
     # Save to file
     with open(COOKIES_PATH, 'w') as f:
@@ -1696,15 +1698,25 @@ async def upload_cookies(request: Request, user=Depends(admin_dep)):
 
     await log_audit(user["_id"], user["email"], "COOKIES_UPLOADED", "YouTube cookies.txt uploaded")
 
-    # Quick health check
+    # Fast content-based health check (no yt-dlp invocation, can't hang).
     health = await check_cookies_health()
     return {"message": "Cookies uploaded", "health": health}
 
 @api_router.get("/cookies/status")
 async def cookies_status(user=Depends(admin_dep)):
-    """Check if cookies are configured and healthy."""
+    """Check if cookies are configured and healthy (content-based, fast)."""
     health = await check_cookies_health()
     return health
+
+
+@api_router.post("/cookies/probe")
+async def cookies_deep_probe(user=Depends(admin_dep)):
+    """Optional live yt-dlp probe to confirm cookies still authenticate.
+
+    Capped at 12 seconds so a stale cookies file can't hang the admin UI.
+    """
+    from drive_utils import probe_cookies_with_ytdlp
+    return await probe_cookies_with_ytdlp(timeout_seconds=12)
 
 @api_router.delete("/cookies")
 async def delete_cookies(user=Depends(admin_dep)):

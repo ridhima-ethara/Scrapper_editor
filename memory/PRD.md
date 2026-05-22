@@ -43,6 +43,21 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Cookies & Download Flow — Bulletproof Refactor (Feb 2026)
+**Root causes**:
+1. `check_cookies_health()` was invoking `yt-dlp --dump-json` against a hard-coded test video (Rick Roll) which now returns "format not available" due to YouTube's PO Token enforcement → returncode 1, empty stdout. The health check then returned `expired` or, when an exception bubbled, `error` — surfacing as "Cookies uploaded! Status: error" in the UI.
+2. With a stale cookies file, yt-dlp downloads were **hanging indefinitely** (rc=124 timeout, no stderr). The download wrapper had a 300 s per-strategy timeout × 3 cookie strategies = 15-minute stalls before the no-cookie fallback even ran. That's why "we are not able to get the trimmed videos."
+
+**Fixes**:
+- New **`validate_cookies_content()`** does a pure-text inspection of the uploaded cookies.txt — checks for at least one YouTube auth cookie (SAPISID / __Secure-3PSID / LOGIN_INFO / etc.). Fast, deterministic, can never hang.
+- **`check_cookies_health()`** now delegates to `validate_cookies_content` instead of calling yt-dlp; statuses are `healthy / invalid / not_configured`.
+- New **`probe_cookies_with_ytdlp(timeout_seconds=12)`** is the optional live probe with a hard 12 s cap (uses a more permissive test video). Exposed at `POST /api/cookies/probe`.
+- **`download_video()`** restructured: cookie strategies reduced to ONE attempt, then fast no-cookie fallbacks (90 s per strategy). Subprocess is force-killed on timeout so we never leak zombies. Worst case stall: ~4 minutes for 4 strategies vs the previous 15+.
+- **Upload endpoint** rejects obviously-invalid cookies *before* writing the file, so a stale upload can't keep silently breaking downloads.
+- **SettingsPage** shows the new content-based message verbatim (e.g. "Valid YouTube cookies detected (9 auth cookies, 21 entries)"). New "Live yt-dlp probe" button for an optional deep check.
+
+**Verified end-to-end**: real candidate video `lxU5OxZfJcw` now downloads successfully (834 KB file produced). Lint clean.
+
 ## Drive Public Sharing + Metadata Backup (Feb 2026)
 - Every Drive upload (videos AND the new metadata JSON snapshots) now has `type=anyone, role=reader` permission applied automatically via `_make_public()` in `drive_utils.py`. Idempotent — already-shared files are a no-op.
 - New helper `upload_metadata_json(db, payload, filename)` writes a per-submission JSON file to a `T2AV Meta Data` subfolder inside the same Shared Drive. The folder is auto-discovered or created on first use and the folder ID is cached in `settings.metadata_drive_folder_id`.

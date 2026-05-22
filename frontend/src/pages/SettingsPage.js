@@ -10,6 +10,8 @@ export default function SettingsPage() {
   const [driveStatus, setDriveStatus] = useState(null);
   const [cookiesText, setCookiesText] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState(null);
   const [msg, setMsg] = useState(null);
   const fileRef = useRef(null);
 
@@ -17,7 +19,7 @@ export default function SettingsPage() {
     try {
       const { data } = await api.get("/drive/status");
       setDriveStatus(data);
-    } catch {}
+    } catch { /* noop */ }
   };
 
   useEffect(() => { fetchStatus(); }, []);
@@ -27,15 +29,32 @@ export default function SettingsPage() {
       setMsg({ type: "error", text: "Please paste valid cookies.txt content" });
       return;
     }
-    setUploading(true); setMsg(null);
+    setUploading(true); setMsg(null); setProbeResult(null);
     try {
       const { data } = await api.post("/cookies/upload", { content: cookiesText });
-      setMsg({ type: "success", text: `Cookies uploaded! Status: ${data.health?.status}` });
+      const h = data.health || {};
+      // The new content-based health check is deterministic — we know whether
+      // we have YouTube auth cookies even if we can't reach youtube.com.
+      if (h.status === "healthy") {
+        setMsg({ type: "success", text: h.message || "Cookies uploaded and validated." });
+      } else {
+        setMsg({ type: "error", text: h.message || `Cookies stored but validation failed (${h.status}).` });
+      }
       setCookiesText("");
       fetchStatus();
     } catch (err) {
       setMsg({ type: "error", text: err.response?.data?.detail || "Upload failed" });
     } finally { setUploading(false); }
+  };
+
+  const runDeepProbe = async () => {
+    setProbing(true); setProbeResult(null);
+    try {
+      const { data } = await api.post("/cookies/probe");
+      setProbeResult(data);
+    } catch (err) {
+      setProbeResult({ status: "error", message: err.response?.data?.detail || "Probe failed" });
+    } finally { setProbing(false); }
   };
 
   const deleteCookies = async () => {
@@ -83,15 +102,41 @@ export default function SettingsPage() {
           </div>
 
           {/* Current Status */}
-          <div className="flex items-center gap-2 mb-5">
+          <div className="flex items-center gap-2 mb-3">
             {cs?.status === "healthy" ? (
               <><CheckCircle size={16} className="text-emerald-400" weight="fill" /><span className="text-sm text-emerald-300">Cookies active — downloads will use authenticated session</span></>
+            ) : cs?.status === "invalid" ? (
+              <><Warning size={16} className="text-amber-400" weight="fill" /><span className="text-sm text-amber-300">Cookies file missing YouTube auth — please re-export</span></>
             ) : cs?.status === "expired" ? (
               <><Warning size={16} className="text-amber-400" weight="fill" /><span className="text-sm text-amber-300">Cookies expired — please re-upload</span></>
             ) : (
-              <><XCircle size={16} className="text-slate-400" weight="fill" /><span className="text-sm text-slate-400">No cookies configured — downloads may fail with 403 errors</span></>
+              <><XCircle size={16} className="text-slate-400" weight="fill" /><span className="text-sm text-slate-400">No cookies configured — downloads fall back to anonymous mode</span></>
             )}
           </div>
+
+          {cs?.message && (
+            <p data-testid="cookies-message" className="text-[11px] text-slate-500 mb-3 break-words">{cs.message}</p>
+          )}
+
+          {/* Deep probe — optional, capped at 12s */}
+          {cs?.status === "healthy" && (
+            <div className="flex items-center gap-3 mb-5">
+              <button
+                data-testid="deep-probe-btn"
+                onClick={runDeepProbe}
+                disabled={probing}
+                className="text-[11px] text-indigo-300 hover:text-indigo-200 bg-indigo-500/10 border border-indigo-500/20 rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50 flex items-center gap-1.5"
+              >
+                {probing ? <Spinner size={11} className="animate-spin" /> : <Info size={11} />}
+                {probing ? "Probing YouTube..." : "Live yt-dlp probe"}
+              </button>
+              {probeResult && (
+                <span className={`text-[11px] ${probeResult.status === "healthy" ? "text-emerald-300" : probeResult.status === "timeout" ? "text-amber-300" : "text-red-300"}`}>
+                  {probeResult.status}: {(probeResult.message || "").slice(0, 100)}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Instructions */}
           <div className="bg-[#080808] border border-[#1A2222] rounded-xl p-4 mb-5">
