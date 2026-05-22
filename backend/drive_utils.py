@@ -280,6 +280,14 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
     output_path = os.path.join(TRIMMED_DIR, f"{task_id}_{video_id}.mp4")
     duration = trim_end - trim_start
 
+    # Fail loudly when the binary is missing rather than producing an empty
+    # output file. ``ensure_ffmpeg_installed`` runs on startup to self-heal,
+    # but if the binary disappears mid-session this guard surfaces a clear
+    # error to the task download_status field.
+    if not os.path.exists("/usr/bin/ffmpeg"):
+        logger.error("ffmpeg binary missing at /usr/bin/ffmpeg — trim cannot run")
+        return None
+
     cmd = [
         "/usr/bin/ffmpeg", "-y",
         "-ss", str(trim_start),

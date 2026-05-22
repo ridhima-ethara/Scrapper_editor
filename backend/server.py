@@ -1718,6 +1718,47 @@ async def cookies_deep_probe(user=Depends(admin_dep)):
     from drive_utils import probe_cookies_with_ytdlp
     return await probe_cookies_with_ytdlp(timeout_seconds=12)
 
+
+@api_router.get("/health/system")
+async def system_health(user=Depends(admin_dep)):
+    """One-stop system health for the platform's external dependencies.
+
+    Returns whether ffmpeg/ffprobe binaries are installed, the cookies state,
+    and whether the Drive service account is configured. Surfaces silent
+    infra issues (most commonly: ffmpeg wiped by a container reset).
+    """
+    ffmpeg_path = "/usr/bin/ffmpeg"
+    ffprobe_path = "/usr/bin/ffprobe"
+    ffmpeg_ok = os.path.exists(ffmpeg_path)
+    ffprobe_ok = os.path.exists(ffprobe_path)
+
+    ffmpeg_version = ""
+    if ffmpeg_ok:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_path, "-version",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+            ffmpeg_version = (out.decode().splitlines() or [""])[0]
+        except Exception:
+            pass
+
+    drive_sa = await db.settings.find_one({"key": "google_drive_service_account"})
+    cookies = await check_cookies_health()
+
+    return {
+        "ffmpeg": {
+            "installed": ffmpeg_ok and ffprobe_ok,
+            "path": ffmpeg_path,
+            "version": ffmpeg_version,
+        },
+        "drive": {
+            "service_account_configured": bool(drive_sa),
+        },
+        "cookies": cookies,
+    }
+
 @api_router.delete("/cookies")
 async def delete_cookies(user=Depends(admin_dep)):
     """Remove cookies."""
@@ -1820,9 +1861,45 @@ async def startup():
     await seed_service_account(db)
     await restore_cookies(db)
     await backfill_user_roles(db)
+    await ensure_ffmpeg_installed()
     # Auto-start cron job
     await cron_job.start()
     logger.info("Platform started, admin seeded, categories loaded, cron job started")
+
+
+async def ensure_ffmpeg_installed():
+    """Self-heal startup check — installs ffmpeg if the binary is missing.
+
+    Container resets wipe ``/usr/bin/ffmpeg`` periodically and the trim step
+    silently fails when it does. Rather than rely on humans to spot it, we
+    detect the missing binary on every backend startup and re-install it.
+    The result is logged and exposed via ``/api/health/ffmpeg`` so the admin
+    can see at a glance whether trimming is currently functional.
+    """
+    if os.path.exists("/usr/bin/ffmpeg") and os.path.exists("/usr/bin/ffprobe"):
+        logger.info("ffmpeg/ffprobe present — trim step ready")
+        return
+    logger.warning("ffmpeg missing on startup — attempting auto-install via apt-get")
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            logger.error("ffmpeg apt-get install timed out — trims will fail until manually fixed")
+            return
+        if os.path.exists("/usr/bin/ffmpeg"):
+            logger.info("ffmpeg auto-installed successfully")
+        else:
+            logger.error(f"ffmpeg install did NOT produce binary: {stderr.decode()[:300]}")
+    except Exception as e:
+        logger.error(f"ffmpeg auto-install crashed: {e}")
 
 
 async def backfill_user_roles(database):

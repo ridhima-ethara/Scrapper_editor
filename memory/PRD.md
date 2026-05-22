@@ -43,6 +43,13 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## FFmpeg Self-Healing (Feb 2026)
+The container environment keeps losing `/usr/bin/ffmpeg` on restarts, silently breaking the trim step (downloads worked, but no cached clip appeared).
+Three permanent safeguards now in place:
+1. **`ensure_ffmpeg_installed()`** runs on every backend startup — checks for `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` and triggers `apt-get install -y ffmpeg` (180 s cap) if either is missing. Result is logged.
+2. **`trim_video_ffmpeg()`** now short-circuits with a clear error log if the binary is missing instead of producing a silent empty file.
+3. **`GET /api/health/system`** + new "Trim Engine" card on the Settings page surface `ffmpeg.installed / path / version` so admins see the status at a glance — no more debugging through supervisor logs.
+
 ## Cookies & Download Flow — Bulletproof Refactor (Feb 2026)
 **Root causes**:
 1. `check_cookies_health()` was invoking `yt-dlp --dump-json` against a hard-coded test video (Rick Roll) which now returns "format not available" due to YouTube's PO Token enforcement → returncode 1, empty stdout. The health check then returned `expired` or, when an exception bubbled, `error` — surfacing as "Cookies uploaded! Status: error" in the UI.

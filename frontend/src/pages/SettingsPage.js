@@ -8,6 +8,7 @@ import {
 
 export default function SettingsPage() {
   const [driveStatus, setDriveStatus] = useState(null);
+  const [systemHealth, setSystemHealth] = useState(null);
   const [cookiesText, setCookiesText] = useState("");
   const [uploading, setUploading] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -19,6 +20,10 @@ export default function SettingsPage() {
     try {
       const { data } = await api.get("/drive/status");
       setDriveStatus(data);
+    } catch { /* noop */ }
+    try {
+      const { data } = await api.get("/health/system");
+      setSystemHealth(data);
     } catch { /* noop */ }
   };
 
@@ -92,6 +97,27 @@ export default function SettingsPage() {
               <><XCircle size={16} className="text-red-400" weight="fill" /><span className="text-sm text-red-300">Not configured</span></>
             )}
           </div>
+        </div>
+
+        {/* Trim engine (FFmpeg) status */}
+        <div className="bg-[#0C0C0C] border border-[#161A1A] rounded-xl p-6 animate-in">
+          <div className="flex items-center gap-3 mb-4">
+            <CheckCircle size={20} className={systemHealth?.ffmpeg?.installed ? "text-emerald-400" : "text-red-400"} weight="fill" />
+            <h3 className="text-base font-bold text-white">Trim Engine</h3>
+          </div>
+          {systemHealth?.ffmpeg?.installed ? (
+            <>
+              <p className="text-sm text-emerald-300">FFmpeg installed — trim &amp; cache step is healthy</p>
+              {systemHealth.ffmpeg.version && (
+                <p className="text-[10px] text-slate-500 mt-1 font-mono break-all">{systemHealth.ffmpeg.version}</p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-red-300">FFmpeg missing at <code className="text-xs">/usr/bin/ffmpeg</code> — trim step will fail.</p>
+              <p className="text-xs text-slate-400 mt-2">The platform attempts to auto-install on each backend start. If you keep seeing this, restart the backend or contact ops.</p>
+            </>
+          )}
         </div>
 
         {/* YouTube Cookies */}
