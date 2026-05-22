@@ -18,7 +18,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from drive_utils import get_cookies_path
+from drive_utils import get_cookies_path, resolve_bin
 from sourcing import (
     assess_video,
     is_text_risky,
@@ -225,8 +225,12 @@ class VideoCronJob:
     # ---------------------------------------------------------------- yt-dlp
     async def _yt_search(self, query, max_results=6):
         """Flat ytsearch — fast, returns titles + IDs only."""
+        ytdlp = resolve_bin("yt-dlp")
+        if not ytdlp:
+            logger.error("yt-dlp binary not found — skipping search")
+            return []
         cmd = [
-            "/root/.venv/bin/yt-dlp",
+            ytdlp,
             f"ytsearch{max_results}:{query}",
             "--dump-json",
             "--no-download",
@@ -277,8 +281,11 @@ class VideoCronJob:
 
     async def _yt_metadata(self, video_id: str) -> dict | None:
         """Fetch full metadata for a single video (width/height/fps/asr/duration)."""
+        ytdlp = resolve_bin("yt-dlp")
+        if not ytdlp:
+            return None
         cmd = [
-            "/root/.venv/bin/yt-dlp",
+            ytdlp,
             f"https://www.youtube.com/watch?v={video_id}",
             "--dump-json",
             "--no-download",

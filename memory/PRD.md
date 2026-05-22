@@ -43,6 +43,17 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Path-agnostic Binary Resolution + yt-dlp Self-Heal (Feb 2026)
+**Production failure**: deploys were silently breaking because `/root/.venv/bin/yt-dlp` doesn't exist on the production container (different install location vs preview). Every download failed with `[Errno 2] No such file or directory`. Same class of failure as the ffmpeg disappearance from previous rounds.
+
+**Permanent fix**:
+1. **`resolve_bin(name)`** in `drive_utils.py` is a path-agnostic resolver. Tries known install prefixes (`/root/.venv/bin`, `/usr/local/bin`, `/usr/bin`, `/opt/...`) then falls back to `shutil.which()`. Caches the first hit and auto-invalidates if the cached path disappears mid-session.
+2. **All hardcoded binary paths replaced** in `server.py`, `drive_utils.py`, and `cron_job.py` (yt-dlp + ffmpeg + ffprobe — 7 call sites in total).
+3. **`ensure_ytdlp_installed()`** runs on every backend startup alongside `ensure_ffmpeg_installed()`. Runs `pip install --upgrade --pre 'yt-dlp[default]'` (180 s cap) when the binary is missing. Result logged.
+4. **`/api/health/system`** now reports `ytdlp.installed/path/version` alongside ffmpeg. **Settings page** gained a "YouTube Downloader" status card.
+
+**Result**: ffmpeg version mismatches (5.x preview vs 7.x production) no longer matter — both speak the same trim command. yt-dlp missing in production no longer matters — startup self-heals before the first request lands.
+
 ## Production Hardening — 5 Failure Modes Mitigated (Feb 2026)
 Targeted fixes for the production failure modes the user reported:
 

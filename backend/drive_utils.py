@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import glob
+import shutil
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +17,44 @@ METADATA_FOLDER_NAME = "T2AV Meta Data"   # sibling subfolder created on demand
 
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 os.makedirs(TRIMMED_DIR, exist_ok=True)
+
+
+# ─────────── Dynamic binary path resolution ───────────
+# Production and preview containers install yt-dlp / ffmpeg / ffprobe at
+# different locations (``/root/.venv/bin`` vs ``/usr/local/bin`` vs ``/usr/bin``
+# depending on whether they're virtual-env binaries or apt packages). Hardcoding
+# any single path means the platform falls over whenever ops swap the image.
+# These helpers cache the *first found* path so the lookup is essentially free
+# after the first call, and re-resolve transparently if the cached path
+# disappears (e.g. container restart wipes ``/usr/bin/ffmpeg``).
+_BIN_CANDIDATES = {
+    "yt-dlp": ["/root/.venv/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"],
+    "ffmpeg": ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/ffmpeg/bin/ffmpeg"],
+    "ffprobe": ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe", "/opt/ffmpeg/bin/ffprobe"],
+}
+_BIN_CACHE: dict[str, str | None] = {}
+
+
+def resolve_bin(name: str) -> str | None:
+    """Return an absolute path to ``name`` (yt-dlp / ffmpeg / ffprobe) or None.
+
+    Looks at a few known install prefixes first, then falls back to ``$PATH``.
+    Result is cached but a missing-on-disk cached path is invalidated and
+    re-resolved so a wiped binary self-heals without a backend restart.
+    """
+    cached = _BIN_CACHE.get(name)
+    if cached and os.path.exists(cached):
+        return cached
+    for path in _BIN_CANDIDATES.get(name, []):
+        if os.path.exists(path):
+            _BIN_CACHE[name] = path
+            return path
+    path = shutil.which(name)
+    if path:
+        _BIN_CACHE[name] = path
+        return path
+    _BIN_CACHE[name] = None
+    return None
 
 
 def get_cookies_path():
@@ -149,9 +188,14 @@ async def download_video(video_id, youtube_url):
         ],
     })
 
+    ytdlp = resolve_bin("yt-dlp")
+    if not ytdlp:
+        logger.error("yt-dlp binary not found on this host — cannot download")
+        return None
+
     for strat in strategies:
         cmd = [
-            "/root/.venv/bin/yt-dlp",
+            ytdlp,
             *strat["args"],
             "-o", outtmpl,
             "--no-playlist",
@@ -250,11 +294,15 @@ async def probe_cookies_with_ytdlp(timeout_seconds: int = 12) -> dict:
     if not cookies:
         return {"status": "not_configured", "message": "No cookies.txt uploaded"}
 
+    ytdlp = resolve_bin("yt-dlp")
+    if not ytdlp:
+        return {"status": "error", "message": "yt-dlp binary not found on this host"}
+
     env = os.environ.copy()
     env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
     # Test against a known stable public video.
     cmd = [
-        "/root/.venv/bin/yt-dlp",
+        ytdlp,
         "--cookies", cookies,
         "--no-warnings",
         "--socket-timeout", "8",
@@ -295,12 +343,13 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
     # output file. ``ensure_ffmpeg_installed`` runs on startup to self-heal,
     # but if the binary disappears mid-session this guard surfaces a clear
     # error to the task download_status field.
-    if not os.path.exists("/usr/bin/ffmpeg"):
-        logger.error("ffmpeg binary missing at /usr/bin/ffmpeg — trim cannot run")
+    ffmpeg = resolve_bin("ffmpeg")
+    if not ffmpeg:
+        logger.error("ffmpeg binary not found on this host — trim cannot run")
         return None
 
     cmd = [
-        "/usr/bin/ffmpeg", "-y",
+        ffmpeg, "-y",
         # Hard cap real-world wall time inside ffmpeg too — belt + braces with
         # our asyncio.wait_for timeout. If ffmpeg-the-process spins, this
         # ensures it self-terminates before we have to kill it.
@@ -362,8 +411,12 @@ async def probe_audio_sample_rate(file_path: str) -> int:
     """
     if not file_path or not os.path.exists(file_path):
         return 0
+    ffprobe = resolve_bin("ffprobe")
+    if not ffprobe:
+        logger.warning("ffprobe binary not found — cannot probe audio sample rate")
+        return 0
     cmd = [
-        "/usr/bin/ffprobe", "-v", "error",
+        ffprobe, "-v", "error",
         "-select_streams", "a:0",
         "-show_entries", "stream=sample_rate",
         "-of", "default=noprint_wrappers=1:nokey=1",

@@ -108,14 +108,41 @@ export default function SettingsPage() {
           {systemHealth?.ffmpeg?.installed ? (
             <>
               <p className="text-sm text-emerald-300">FFmpeg installed — trim &amp; cache step is healthy</p>
+              {systemHealth.ffmpeg.path && (
+                <p className="text-[10px] text-slate-500 mt-1 font-mono break-all">path: {systemHealth.ffmpeg.path}</p>
+              )}
               {systemHealth.ffmpeg.version && (
                 <p className="text-[10px] text-slate-500 mt-1 font-mono break-all">{systemHealth.ffmpeg.version}</p>
               )}
             </>
           ) : (
             <>
-              <p className="text-sm text-red-300">FFmpeg missing at <code className="text-xs">/usr/bin/ffmpeg</code> — trim step will fail.</p>
+              <p className="text-sm text-red-300">FFmpeg binary not found — trim step will fail.</p>
               <p className="text-xs text-slate-400 mt-2">The platform attempts to auto-install on each backend start. If you keep seeing this, restart the backend or contact ops.</p>
+            </>
+          )}
+        </div>
+
+        {/* YouTube downloader (yt-dlp) status */}
+        <div className="bg-[#0C0C0C] border border-[#161A1A] rounded-xl p-6 animate-in">
+          <div className="flex items-center gap-3 mb-4">
+            <CheckCircle size={20} className={systemHealth?.ytdlp?.installed ? "text-emerald-400" : "text-red-400"} weight="fill" />
+            <h3 className="text-base font-bold text-white">YouTube Downloader</h3>
+          </div>
+          {systemHealth?.ytdlp?.installed ? (
+            <>
+              <p className="text-sm text-emerald-300">yt-dlp installed — discovery &amp; trim downloads are healthy</p>
+              {systemHealth.ytdlp.path && (
+                <p className="text-[10px] text-slate-500 mt-1 font-mono break-all">path: {systemHealth.ytdlp.path}</p>
+              )}
+              {systemHealth.ytdlp.version && (
+                <p className="text-[10px] text-slate-500 mt-1 font-mono break-all">version: {systemHealth.ytdlp.version}</p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-red-300">yt-dlp binary not found — discovery and downloads will fail.</p>
+              <p className="text-xs text-slate-400 mt-2">The platform attempts to auto-install on each backend start via pip. If you keep seeing this, restart the backend or contact ops.</p>
             </>
           )}
         </div>

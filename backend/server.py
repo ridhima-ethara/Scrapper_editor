@@ -520,8 +520,13 @@ def generate_search_queries(category: str, subcategory: str, description: str) -
 
 
 async def run_yt_search(query: str, max_results: int = 5) -> list:
+    from drive_utils import resolve_bin
+    ytdlp = resolve_bin("yt-dlp")
+    if not ytdlp:
+        logger.error("yt-dlp binary not found — search disabled")
+        return []
     cmd = [
-        "/root/.venv/bin/yt-dlp",
+        ytdlp,
         f"ytsearch{max_results}:{query}",
         "--dump-json",
         "--no-download",
@@ -1745,35 +1750,45 @@ async def cookies_deep_probe(user=Depends(admin_dep)):
 async def system_health(user=Depends(admin_dep)):
     """One-stop system health for the platform's external dependencies.
 
-    Returns whether ffmpeg/ffprobe binaries are installed, the cookies state,
-    and whether the Drive service account is configured. Surfaces silent
-    infra issues (most commonly: ffmpeg wiped by a container reset).
+    Returns whether ffmpeg/ffprobe/yt-dlp binaries are installed, the cookies
+    state, and whether the Drive service account is configured. Surfaces
+    silent infra issues (most common: ffmpeg / yt-dlp wiped by a container
+    reset). Path-agnostic — works in both preview and production.
     """
-    ffmpeg_path = "/usr/bin/ffmpeg"
-    ffprobe_path = "/usr/bin/ffprobe"
-    ffmpeg_ok = os.path.exists(ffmpeg_path)
-    ffprobe_ok = os.path.exists(ffprobe_path)
+    from drive_utils import resolve_bin
+    ffmpeg_path = resolve_bin("ffmpeg")
+    ffprobe_path = resolve_bin("ffprobe")
+    ytdlp_path = resolve_bin("yt-dlp")
 
-    ffmpeg_version = ""
-    if ffmpeg_ok:
+    async def _version(path: str, args: list) -> str:
+        if not path:
+            return ""
         try:
             proc = await asyncio.create_subprocess_exec(
-                ffmpeg_path, "-version",
+                path, *args,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-            ffmpeg_version = (out.decode().splitlines() or [""])[0]
+            return (out.decode().splitlines() or [""])[0]
         except Exception:
-            pass
+            return ""
+
+    ffmpeg_version = await _version(ffmpeg_path, ["-version"]) if ffmpeg_path else ""
+    ytdlp_version = await _version(ytdlp_path, ["--version"]) if ytdlp_path else ""
 
     drive_sa = await db.settings.find_one({"key": "google_drive_service_account"})
     cookies = await check_cookies_health()
 
     return {
         "ffmpeg": {
-            "installed": ffmpeg_ok and ffprobe_ok,
+            "installed": bool(ffmpeg_path and ffprobe_path),
             "path": ffmpeg_path,
             "version": ffmpeg_version,
+        },
+        "ytdlp": {
+            "installed": bool(ytdlp_path),
+            "path": ytdlp_path,
+            "version": ytdlp_version,
         },
         "drive": {
             "service_account_configured": bool(drive_sa),
@@ -1884,6 +1899,7 @@ async def startup():
     await restore_cookies(db)
     await backfill_user_roles(db)
     await ensure_ffmpeg_installed()
+    await ensure_ytdlp_installed()
     await resurrect_stuck_downloads()
     await prune_stale_cache_files()
     # Auto-start cron job
@@ -1954,14 +1970,20 @@ async def prune_stale_cache_files():
 async def ensure_ffmpeg_installed():
     """Self-heal startup check — installs ffmpeg if the binary is missing.
 
-    Container resets wipe ``/usr/bin/ffmpeg`` periodically and the trim step
+    Container resets wipe the ffmpeg binary periodically and the trim step
     silently fails when it does. Rather than rely on humans to spot it, we
     detect the missing binary on every backend startup and re-install it.
-    The result is logged and exposed via ``/api/health/ffmpeg`` so the admin
+    The result is logged and exposed via ``/api/health/system`` so the admin
     can see at a glance whether trimming is currently functional.
+
+    Path-agnostic: uses ``resolve_bin`` so an apt-installed ffmpeg at
+    ``/usr/local/bin/ffmpeg`` (production) or ``/usr/bin/ffmpeg`` (preview)
+    both count as present. Major-version differences (5.x vs 7.x) are fine —
+    the trim command uses long-form flags supported by both.
     """
-    if os.path.exists("/usr/bin/ffmpeg") and os.path.exists("/usr/bin/ffprobe"):
-        logger.info("ffmpeg/ffprobe present — trim step ready")
+    from drive_utils import resolve_bin
+    if resolve_bin("ffmpeg") and resolve_bin("ffprobe"):
+        logger.info(f"ffmpeg/ffprobe present — trim step ready (ffmpeg @ {resolve_bin('ffmpeg')})")
         return
     logger.warning("ffmpeg missing on startup — attempting auto-install via apt-get")
     try:
@@ -1978,12 +2000,56 @@ async def ensure_ffmpeg_installed():
                 pass
             logger.error("ffmpeg apt-get install timed out — trims will fail until manually fixed")
             return
-        if os.path.exists("/usr/bin/ffmpeg"):
-            logger.info("ffmpeg auto-installed successfully")
+        if resolve_bin("ffmpeg"):
+            logger.info(f"ffmpeg auto-installed successfully @ {resolve_bin('ffmpeg')}")
         else:
             logger.error(f"ffmpeg install did NOT produce binary: {stderr.decode()[:300]}")
     except Exception as e:
         logger.error(f"ffmpeg auto-install crashed: {e}")
+
+
+async def ensure_ytdlp_installed():
+    """Self-heal startup check — installs yt-dlp if it isn't on disk.
+
+    Same class of failure as ffmpeg: the production container periodically
+    boots without ``/root/.venv/bin/yt-dlp`` and every download fails with
+    ``FileNotFoundError``. ``pip install --upgrade --pre yt-dlp`` is fast
+    (~10 s) and idempotent, so we run it on every startup that doesn't
+    already see the binary.
+    """
+    from drive_utils import resolve_bin
+    found = resolve_bin("yt-dlp")
+    if found:
+        logger.info(f"yt-dlp present — download pipeline ready (yt-dlp @ {found})")
+        return
+    logger.warning("yt-dlp missing on startup — attempting auto-install via pip")
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            # ``--pre`` keeps us on the bleeding-edge nightly to dodge YouTube
+            # cat-and-mouse breakages. ``yt-dlp[default]`` pulls in the
+            # impersonation + EJS extras we use as a download fallback.
+            "pip install --upgrade --pre 'yt-dlp[default]'",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            logger.error("yt-dlp pip install timed out — downloads will fail until manually fixed")
+            return
+        # Force a re-resolve since pip just installed.
+        from drive_utils import _BIN_CACHE
+        _BIN_CACHE.pop("yt-dlp", None)
+        found = resolve_bin("yt-dlp")
+        if found:
+            logger.info(f"yt-dlp auto-installed successfully @ {found}")
+        else:
+            logger.error(f"yt-dlp install did NOT produce binary: {stderr.decode()[:300]}")
+    except Exception as e:
+        logger.error(f"yt-dlp auto-install crashed: {e}")
 
 
 async def backfill_user_roles(database):
