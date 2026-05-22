@@ -15,7 +15,7 @@ load_dotenv("/app/backend/.env")
 from motor.motor_asyncio import AsyncIOMotorClient  # noqa: E402
 import pandas as pd  # noqa: E402
 
-TARGET_TOTAL = 50  # aim for 40-50
+TARGET_TOTAL = 500  # export all eligible candidates (caps high to grab everything)
 OUT_PATH = "/app/youtube_links_export.xlsx"
 
 
