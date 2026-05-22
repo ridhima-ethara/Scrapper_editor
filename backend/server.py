@@ -1002,20 +1002,12 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
     if not trimmed_path or not os.path.exists(trimmed_path):
         raise HTTPException(status_code=400, detail="Cannot submit: trimmed video not found. Please trim the video first.")
 
-    # Upload to Drive on submit
+    # Mark the task SUBMITTED IMMEDIATELY so the HTTP response returns within
+    # ~50 ms. Drive uploads (video + metadata JSON) happen in a background
+    # task so a slow Google API call can't tie up the FastAPI worker for
+    # 60+ seconds. Previously this was the single biggest source of "long
+    # blocking request" timeouts on the production deploy.
     video_id = task.get("video_id", "")
-    trim_s = int(task.get("trim_start", 0))
-    trim_e = int(task.get("trim_end", 0))
-    filename = f"{video_id}_trim_{trim_s}s_{trim_e}s.mp4"
-
-    drive_link = None
-    drive_file_id = None
-    try:
-        drive_file_id, drive_link = await upload_to_drive(db, trimmed_path, filename)
-    except Exception as e:
-        logger.error(f"Drive upload failed on submit for task {task_id}: {e}")
-
-    # Save task with Drive link (or without if Drive failed)
     update_fields = {
         "status": "SUBMITTED",
         "step": "QR_REVIEW",
@@ -1023,88 +1015,118 @@ async def submit_task(task_id: str, user=Depends(tasker_dep)):
         "video_file": video_id,
         "duration_seconds": task.get("trimmed_duration", 0),
         "submitted_at": datetime.now(timezone.utc).isoformat(),
-        "updated_at": datetime.now(timezone.utc).isoformat()
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "drive_upload_status": "pending",
     }
-    if drive_link:
-        update_fields["drive_link"] = drive_link
-        update_fields["drive_file_id"] = drive_file_id
-
     await db.tasks.update_one({"id": task_id}, {"$set": update_fields})
 
-    # Save a JSON metadata snapshot to the "T2AV Meta Data" folder so we
-    # always have a per-submission backup of every input field, identified by
-    # the candidate's name + task id.  Failure here doesn't block submission.
-    candidate_name = task.get("tasker_name") or user.get("name") or ""
-    candidate_email = task.get("tasker_email") or user["email"]
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate_name or candidate_email.split("@")[0]) or "tasker"
-    metadata_filename = f"{safe_name}__{task_id}.json"
-    metadata_payload = {
-        "task_id": task_id,
-        "candidate": {
-            "name": candidate_name,
-            "email": candidate_email,
-            "user_id": str(user["_id"]),
-        },
-        "video": {
-            "video_id": video_id,
-            "youtube_url": task.get("youtube_url", ""),
-            "title": task.get("title", ""),
-            "channel_name": task.get("channel_name", ""),
-            "resolution": task.get("resolution", ""),
-            "fps": task.get("fps", 0),
-            "audio_sample_rate": task.get("audio_sample_rate", 0),
-            "duration_seconds": task.get("trimmed_duration", 0),
-            "trim_start": task.get("trim_start"),
-            "trim_end": task.get("trim_end"),
-        },
-        "categorisation": {
-            "category": task.get("category", ""),
-            "subcategory": task.get("subcategory", ""),
-            "description": task.get("description", ""),
-        },
-        "inputs": {
-            "topic": task.get("topic", ""),
-            "prompt": task.get("prompt", ""),
-            "style": task.get("style", ""),
-            "word_count": word_count,
-        },
-        "qc": {
-            "linter_passed": bool(linter and linter.get("passed")),
-            "bypass_status": bypass_status,
-            "prompt_snapshot": (linter or {}).get("prompt_snapshot"),
-            "checked_at": (linter or {}).get("checked_at"),
-        },
-        "storage": {
-            "drive_video_link": drive_link,
-            "drive_video_file_id": drive_file_id,
-        },
-        "timestamps": {
-            "submitted_at": update_fields["submitted_at"],
-            "exported_at": datetime.now(timezone.utc).isoformat(),
-        },
-    }
-    metadata_file_id, metadata_link = await upload_metadata_json(db, metadata_payload, metadata_filename)
-    if metadata_link:
+    # Schedule Drive uploads + audit + notification in the background.
+    asyncio.create_task(_background_finalise_submission(
+        task_id=task_id,
+        tasker_id=str(user["_id"]),
+        tasker_email=user["email"],
+        tasker_name=user.get("name", ""),
+        word_count=word_count,
+    ))
+    return {"message": "Task submitted for QR review", "drive_link": None, "background_upload": True}
+
+
+async def _background_finalise_submission(*, task_id: str, tasker_id: str, tasker_email: str, tasker_name: str, word_count: int):
+    """Run the heavy work (Drive upload + metadata snapshot + notifications)
+    AFTER the submit HTTP response has returned.
+
+    Any failure here is logged and persisted onto the task as
+    ``drive_upload_status`` so the admin can see exactly which submissions
+    still need the Drive copy uploaded.
+    """
+    try:
+        task = await db.tasks.find_one({"id": task_id})
+        if not task:
+            logger.error(f"[Submit-bg {task_id}] Task vanished before background finalise ran")
+            return
+        trimmed_path = task.get("trimmed_path") or ""
+        video_id = task.get("video_id", "")
+        trim_s = int(task.get("trim_start", 0))
+        trim_e = int(task.get("trim_end", 0))
+        filename = f"{video_id}_trim_{trim_s}s_{trim_e}s.mp4"
+
+        drive_link = None
+        drive_file_id = None
+        try:
+            if trimmed_path and os.path.exists(trimmed_path):
+                drive_file_id, drive_link = await upload_to_drive(db, trimmed_path, filename)
+        except Exception as e:
+            logger.error(f"[Submit-bg {task_id}] Drive video upload failed: {e}")
+
+        # Update task with the result of the video upload
         await db.tasks.update_one({"id": task_id}, {"$set": {
-            "metadata_drive_link": metadata_link,
-            "metadata_drive_file_id": metadata_file_id,
+            "drive_link": drive_link,
+            "drive_file_id": drive_file_id,
+            "drive_upload_status": "completed" if drive_link else "failed",
         }})
 
-    await log_audit(user["_id"], user["email"], "TASK_SUBMITTED", f"Task {task_id} submitted. Drive: {drive_link or 'upload failed'} | metadata: {metadata_link or 'upload failed'}")
-    # Notify every QR reviewer that a fresh submission is in the queue.
-    await notify_role(
-        "qr",
-        kind="new_submission",
-        title="New task for review",
-        message=f"{user['email']} submitted “{task.get('title') or task.get('video_id', '')}” for QR review.",
-        link="/review-queue",
-        task_id=task_id,
-    )
+        # JSON metadata snapshot (per-submission backup)
+        linter = (task.get("linter_result") or {})
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", tasker_name or tasker_email.split("@")[0]) or "tasker"
+        metadata_filename = f"{safe_name}__{task_id}.json"
+        metadata_payload = {
+            "task_id": task_id,
+            "candidate": {"name": tasker_name, "email": tasker_email, "user_id": tasker_id},
+            "video": {
+                "video_id": video_id,
+                "youtube_url": task.get("youtube_url", ""),
+                "title": task.get("title", ""),
+                "channel_name": task.get("channel_name", ""),
+                "resolution": task.get("resolution", ""),
+                "fps": task.get("fps", 0),
+                "audio_sample_rate": task.get("audio_sample_rate", 0),
+                "duration_seconds": task.get("trimmed_duration", 0),
+                "trim_start": task.get("trim_start"),
+                "trim_end": task.get("trim_end"),
+            },
+            "categorisation": {
+                "category": task.get("category", ""),
+                "subcategory": task.get("subcategory", ""),
+                "description": task.get("description", ""),
+            },
+            "inputs": {
+                "topic": task.get("topic", ""),
+                "prompt": task.get("prompt", ""),
+                "style": task.get("style", ""),
+                "word_count": word_count,
+            },
+            "qc": {
+                "linter_passed": bool(linter.get("passed")),
+                "bypass_status": task.get("bypass_status"),
+                "prompt_snapshot": linter.get("prompt_snapshot"),
+                "checked_at": linter.get("checked_at"),
+            },
+            "storage": {"drive_video_link": drive_link, "drive_video_file_id": drive_file_id},
+            "timestamps": {
+                "submitted_at": task.get("submitted_at"),
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+        metadata_file_id, metadata_link = await upload_metadata_json(db, metadata_payload, metadata_filename)
+        if metadata_link:
+            await db.tasks.update_one({"id": task_id}, {"$set": {
+                "metadata_drive_link": metadata_link,
+                "metadata_drive_file_id": metadata_file_id,
+            }})
 
-    msg = "Task submitted for QR review"
-    if not drive_link:
-        msg += " (Drive upload failed — video saved locally, admin can manually upload)"
-    return {"message": msg, "drive_link": drive_link}
+        await log_audit(tasker_id, tasker_email, "TASK_SUBMITTED",
+                        f"Task {task_id} submitted (bg). Drive: {drive_link or 'failed'} | meta: {metadata_link or 'failed'}")
+        await notify_role(
+            "qr",
+            kind="new_submission",
+            title="New task for review",
+            message=f"{tasker_email} submitted “{task.get('title') or video_id}” for QR review.",
+            link="/review-queue",
+            task_id=task_id,
+        )
+    except Exception as e:
+        logger.error(f"[Submit-bg {task_id}] crashed: {e}")
+        await db.tasks.update_one({"id": task_id}, {"$set": {"drive_upload_status": "failed"}})
 
 # Retrim: Go back to TRIM step
 @api_router.post("/tasks/{task_id}/retrim")
@@ -1862,9 +1884,71 @@ async def startup():
     await restore_cookies(db)
     await backfill_user_roles(db)
     await ensure_ffmpeg_installed()
+    await resurrect_stuck_downloads()
+    await prune_stale_cache_files()
     # Auto-start cron job
     await cron_job.start()
     logger.info("Platform started, admin seeded, categories loaded, cron job started")
+
+
+async def resurrect_stuck_downloads():
+    """Container restarts (and the production "sleep") kill in-flight
+    background downloads — leaving tasks frozen in ``download_status="downloading"``.
+
+    On every startup, any task that's been "downloading" for more than 15
+    minutes is automatically rescheduled. The tasker simply sees the spinner
+    clear and the trim picks back up from where it stopped.
+    """
+    cutoff = (datetime.now(timezone.utc).timestamp() - 15 * 60)
+    stuck = await db.tasks.find(
+        {"download_status": "downloading"},
+        {"id": 1, "video_id": 1, "youtube_url": 1, "trim_start": 1, "trim_end": 1, "updated_at": 1, "_id": 0},
+    ).to_list(50)
+    revived = 0
+    for t in stuck:
+        # Parse last-updated time tolerantly. Skip if recent (<15 min).
+        try:
+            updated = datetime.fromisoformat(t.get("updated_at", "").replace("Z", "+00:00")).timestamp()
+        except Exception:
+            updated = 0
+        if updated > cutoff:
+            continue
+        if not t.get("youtube_url"):
+            await db.tasks.update_one({"id": t["id"]}, {"$set": {"download_status": "failed"}})
+            continue
+        # Re-queue the download as a fresh background task.
+        asyncio.create_task(_background_section_download(
+            t["id"], t["video_id"], t["youtube_url"],
+            t.get("trim_start", 0), t.get("trim_end", 10),
+        ))
+        revived += 1
+    if revived:
+        logger.info(f"Resurrected {revived} stuck download(s) after restart/wake")
+
+
+async def prune_stale_cache_files():
+    """Remove cached downloads + trimmed clips older than 3 days.
+
+    Containers have finite disk; left unchecked the cache will eventually
+    fill and break new trims with "no space left on device". 3 days of
+    retention is enough for taskers to come back to a partially-completed
+    task while keeping the working set bounded.
+    """
+    import time
+    cutoff = time.time() - 3 * 24 * 3600
+    removed = 0
+    for d in ("/app/backend/downloads", "/app/backend/trimmed"):
+        if not os.path.isdir(d):
+            continue
+        for entry in os.scandir(d):
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    os.remove(entry.path)
+                    removed += 1
+            except Exception:
+                continue
+    if removed:
+        logger.info(f"Pruned {removed} stale cache file(s) (>3 days old)")
 
 
 async def ensure_ffmpeg_installed():

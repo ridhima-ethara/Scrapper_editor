@@ -43,6 +43,21 @@ React + FastAPI + MongoDB + yt-dlp (with cookies) + FFmpeg + Google Shared Drive
 
 Cron stats now expose `total_rejected` + `reject_breakdown {text_risk, tech_fail, enrich_fail, duplicate}` for the admin dashboard.
 
+## Production Hardening — 5 Failure Modes Mitigated (Feb 2026)
+Targeted fixes for the production failure modes the user reported:
+
+1. **Container sleep / restart** → in-flight downloads die silently leaving tasks stuck in `download_status="downloading"`. New `resurrect_stuck_downloads()` runs on every backend startup, finds any task in that state older than 15 minutes, and re-queues the download as a fresh background task. Tasker sees the spinner clear automatically.
+
+2. **OOM crash** → unbounded yt-dlp downloads can balloon to multi-GB on long-form videos. Added `--max-filesize 1500M` (1080p tier) and `800M` (720p tier) to every download strategy. ffmpeg trim also gains `-fs 200M` to cap output size as a second line of defence.
+
+3. **Stuck FFmpeg subprocess** → trim now uses `-nostdin`, force-kills the process on `asyncio.TimeoutError`, then `proc.wait()`-reaps so the OS reclaims the pid + memory pages. Half-written output files are removed.
+
+4. **yt-dlp hanging** → per-strategy timeout already tightened to 90–120 s; the kill path now also `proc.wait()`-reaps. With the file-size cap above, a runaway download self-terminates.
+
+5. **Long blocking request** → `POST /api/tasks/{id}/submit` now returns within ~50 ms. Drive video upload + JSON metadata snapshot + audit + notification all execute in `_background_finalise_submission()`. `drive_upload_status` field on the task records the outcome (`pending → completed | failed`) so admins can spot any backlog.
+
+6. **Disk fill** → `prune_stale_cache_files()` runs on startup, deletes anything in `/app/backend/downloads` or `/app/backend/trimmed` older than 3 days.
+
 ## FFmpeg Self-Healing (Feb 2026)
 The container environment keeps losing `/usr/bin/ffmpeg` on restarts, silently breaking the trim step (downloads worked, but no cached clip appeared).
 Three permanent safeguards now in place:

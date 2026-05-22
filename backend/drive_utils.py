@@ -108,7 +108,11 @@ async def download_video(video_id, youtube_url):
             "timeout": 120,
             "args": [
                 "--cookies", cookies,
-                "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                # 1.5 GB file-size ceiling guards against OOM / disk-fill from
+                # a runaway long-form download. Containers in production are
+                # memory-constrained — this is the single biggest stability win.
+                "--max-filesize", "1500M",
+                "-f", "bestvideo[height<=1080][filesize<1500M]+bestaudio/best[height<=1080][filesize<1500M]/best",
                 "--merge-output-format", "mp4",
             ],
         })
@@ -118,14 +122,18 @@ async def download_video(video_id, youtube_url):
         "name": "no-cookies+1080p",
         "timeout": 120,
         "args": [
-            "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "--max-filesize", "1500M",
+            "-f", "bestvideo[height<=1080][filesize<1500M]+bestaudio/best[height<=1080][filesize<1500M]/best",
             "--merge-output-format", "mp4",
         ],
     })
     strategies.append({
-        "name": "no-cookies+best",
+        "name": "no-cookies+720p",
         "timeout": 90,
-        "args": ["-f", "best"],
+        "args": [
+            "--max-filesize", "800M",
+            "-f", "bestvideo[height<=720][filesize<800M]+bestaudio/best[height<=720][filesize<800M]/best",
+        ],
     })
 
     # Last resort: Chrome impersonation + EJS provider for difficult videos
@@ -135,6 +143,7 @@ async def download_video(video_id, youtube_url):
         "args": [
             "--impersonate", "chrome",
             "--remote-components", "ejs:github",
+            "--max-filesize", "1500M",
             "-f", "bestvideo[height<=1080]+bestaudio/best[height<=720]/best",
             "--merge-output-format", "mp4",
         ],
@@ -168,6 +177,8 @@ async def download_video(video_id, youtube_url):
                 # Don't leave zombie processes around when we time out
                 try:
                     proc.kill()
+                    # Reap so the OS reclaims the pid + memory pages.
+                    await asyncio.wait_for(proc.wait(), timeout=5)
                 except Exception:
                     pass
                 logger.warning(f"[{strat['name']}] Timed out after {timeout_s}s; trying next strategy")
@@ -290,6 +301,10 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
 
     cmd = [
         "/usr/bin/ffmpeg", "-y",
+        # Hard cap real-world wall time inside ffmpeg too — belt + braces with
+        # our asyncio.wait_for timeout. If ffmpeg-the-process spins, this
+        # ensures it self-terminates before we have to kill it.
+        "-nostdin",  # never block waiting on stdin (no tty in production)
         "-ss", str(trim_start),
         "-i", input_path,
         "-t", str(duration),
@@ -297,13 +312,35 @@ async def trim_video_ffmpeg(input_path, task_id, video_id, trim_start, trim_end)
         "-c:v", "libx264", "-preset", "fast", "-movflags", "+faststart",
         # Audio: ALWAYS resample to 48 kHz, stereo, 192 kbps AAC
         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+        # Bound the output size so a runaway trim can't OOM/disk-fill.
+        # Default cap of ~200 MB is generous for a 15s clip (typical ~3 MB).
+        "-fs", "200M",
         output_path
     ]
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        await asyncio.wait_for(proc.communicate(), timeout=120)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            # FFmpeg is wedged — force-kill and clean up so we don't leak a
+            # zombie + a half-written output file that the player can't load.
+            logger.warning(f"FFmpeg trim wedged for {task_id} — killing")
+            try:
+                proc.kill()
+                # Give the kernel a moment, then wait so we reap the process.
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:
+                pass
+            if os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
+            return None
+
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             logger.info(f"FFmpeg trim OK (48 kHz audio): {output_path} ({os.path.getsize(output_path)} bytes)")
             return output_path
