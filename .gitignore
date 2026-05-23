@@ -84,3 +84,9 @@ frontend/node_modules/.cache/default-development/0.pack
 backend/downloads/mjPNVa-bXBs.mp4
 backend/downloads/utXfKRoybYg.mp4
 backend/downloads/cHfjIzHZr-g.f137.mp4.part
+.env
+.env.*
+*.env
+credentials.json
+*.key
+.credentials
