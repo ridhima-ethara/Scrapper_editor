@@ -20,6 +20,14 @@ source .venv/bin/activate
 pip install -r backend/requirements.txt
 ```
 
+If you have a Google Drive service-account JSON and YouTube cookies locally, point the backend env at them:
+
+```bash
+GOOGLE_SERVICE_ACCOUNT_JSON_FILE=/absolute/path/to/service_account.json
+YOUTUBE_COOKIES_FILE=cookies.txt
+CORS_ORIGINS=http://localhost:3000
+```
+
 Start PostgreSQL locally and point `DATABASE_URL` at it. Then run the API:
 
 ```bash
@@ -60,5 +68,8 @@ python backend/migrate_mongo_to_postgres.py
 ## Notes
 
 - YouTube cookies and Drive credentials are now stored encrypted at rest.
+- The backend can seed Drive credentials from `GOOGLE_SERVICE_ACCOUNT_JSON` or `GOOGLE_SERVICE_ACCOUNT_JSON_FILE`.
+- The backend can seed YouTube cookies from `YOUTUBE_COOKIES_FILE` or `YOUTUBE_COOKIES_CONTENT`.
+- The backend accepts all `localhost` / `127.0.0.1` dev origins automatically and can be pinned further with `CORS_ORIGINS`.
 - The backend now uses PostgreSQL-backed document storage instead of MongoDB at runtime.
 - Sourcing now enforces 1080p-class video, audio present, 48 kHz, non-live, non-Shorts, and non-animated unless explicitly requested.

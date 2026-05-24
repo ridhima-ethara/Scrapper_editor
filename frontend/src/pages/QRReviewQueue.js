@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
+import { buildBackendUrl } from "@/lib/backend";
 import { formatApiError } from "@/lib/utils";
 import {
   CheckCircle, XCircle, VideoCamera, CaretDown, CaretUp, Spinner,
@@ -183,7 +184,7 @@ export default function QRReviewQueue() {
                               controls
                               preload="metadata"
                               className="w-full h-full object-contain bg-black"
-                              src={`${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?v=${encodeURIComponent(task.trimmed_path || task.id)}`}
+                              src={buildBackendUrl(`/api/tasks/${task.id}/video?v=${encodeURIComponent(task.trimmed_path || task.id)}`)}
                             />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center text-slate-500 text-xs">

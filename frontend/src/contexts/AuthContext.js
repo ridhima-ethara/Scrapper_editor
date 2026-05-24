@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from "react";
 import axios from "axios";
+import { getApiBaseUrl } from "@/lib/backend";
 
-const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+const API = getApiBaseUrl();
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {

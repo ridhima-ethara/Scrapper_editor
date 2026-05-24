@@ -60,6 +60,33 @@ ANIMATION_KEYWORDS = (
     "animate", "animated", "animation", "anime", "cartoon", "cgi", "pixar", "3d render",
 )
 
+DISCOVERY_QUERY_FALLBACKS = {
+    "AV_SYNC_SOUND_EFFECTS": [
+        "authentic audio 1080p",
+        "ambient sound 1080p",
+        "natural sound no music 1080p",
+        "real world foley 1080p",
+    ],
+    "MULTI_SPEAKER_DIALOGUE": [
+        "natural conversation 1080p",
+        "real people talking 1080p",
+        "unscripted dialogue 1080p",
+        "candid interview 1080p",
+    ],
+    "HIGH_MOTION_ACTION": [
+        "wide shot raw footage 1080p",
+        "practice session 1080p",
+        "ambient crowd audio 1080p",
+        "full scene 1080p",
+    ],
+    "PERSON_EMOTING": [
+        "genuine reaction 1080p",
+        "candid emotion 1080p",
+        "real person reaction 1080p",
+        "authentic expression 1080p",
+    ],
+}
+
 CATEGORY_HINTS: dict[str, dict[str, list[str]]] = {
     "AV_SYNC_SOUND_EFFECTS": {
         "positive": ["no music", "real sound", "natural audio", "foley", "ambient"],
@@ -146,8 +173,34 @@ def query_variants(category: str, subcategory: str, description: str,
         seeds.append(f"{sub_clean} real footage 1080p")
 
     # Append one variant per positive hint so each query has a distinct angle.
-    for hint in hints.positive[:3]:
+    for hint in hints.positive:
         seeds.append(f"{sub_clean} {hint} 1080p")
+
+    desc_excerpt = " ".join(desc_words[:8]).replace("—", " ").replace("–", " ").replace(",", "")
+    if desc_excerpt:
+        seeds.append(f"{sub_clean} {desc_excerpt} raw footage 1080p".strip())
+        seeds.append(f"{desc_excerpt} authentic audio 1080p".strip())
+
+    for suffix in DISCOVERY_QUERY_FALLBACKS.get(category, []):
+        seeds.append(f"{sub_clean} {suffix}".strip())
+
+    if allow_animated:
+        seeds.extend([
+            f"{sub_clean} anime scene 1080p",
+            f"{sub_clean} CGI cinematic 1080p",
+        ])
+    elif subcategory in SPORTS_SUBCATEGORIES:
+        seeds.extend([
+            f"{sub_clean} training footage 1080p",
+            f"{sub_clean} slow motion raw 1080p",
+            f"{sub_clean} full sequence 1080p",
+        ])
+    else:
+        seeds.extend([
+            f"{sub_clean} candid footage 1080p",
+            f"{sub_clean} unedited clip 1080p",
+            f"{sub_clean} full scene 1080p",
+        ])
 
     # De-duplicate while preserving order, attach negatives tail, then cap.
     seen: set[str] = set()

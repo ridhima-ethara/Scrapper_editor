@@ -42,7 +42,7 @@ class VideoDiscoveryRequest(BaseModel):
     category: str
     subcategory: str
     description: str
-    max_results: int = 20
+    max_results: int = Field(default=20, ge=1, le=5000)
 
 class CandidateVideoOut(BaseModel):
     model_config = ConfigDict(extra="ignore")

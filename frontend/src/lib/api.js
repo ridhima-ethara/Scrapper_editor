@@ -1,7 +1,8 @@
 import axios from "axios";
+import { getApiBaseUrl } from "@/lib/backend";
 
 const api = axios.create({
-  baseURL: `${process.env.REACT_APP_BACKEND_URL}/api`,
+  baseURL: getApiBaseUrl(),
   withCredentials: true,
   headers: { "Content-Type": "application/json" }
 });

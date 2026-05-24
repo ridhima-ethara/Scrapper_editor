@@ -61,6 +61,7 @@ function App() {
           <Route path="/users" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><UserManagement /></ProtectedRoute>} />
           <Route path="/discovery" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><VideoDiscovery /></ProtectedRoute>} />
           <Route path="/submissions" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><Submissions /></ProtectedRoute>} />
+          <Route path="/exports" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><ExportPage /></ProtectedRoute>} />
           <Route path="/audit" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><AuditLogs /></ProtectedRoute>} />
           <Route path="/settings" element={<ProtectedRoute allowedRoles={ADMIN_ONLY}><SettingsPage /></ProtectedRoute>} />
 

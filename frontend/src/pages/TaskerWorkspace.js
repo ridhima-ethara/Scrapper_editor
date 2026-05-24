@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback, useMemo } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import api from "@/lib/api";
+import { buildBackendUrl } from "@/lib/backend";
 import { formatApiError } from "@/lib/utils";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import TimelineSlider from "@/components/TimelineSlider";
@@ -144,7 +145,7 @@ export default function TaskerWorkspace() {
   const videoSrc = useMemo(() => {
     if (!task?.id) return null;
     const cacheKey = encodeURIComponent(task.trimmed_path || task.updated_at || task.id);
-    return `${process.env.REACT_APP_BACKEND_URL}/api/tasks/${task.id}/video?v=${cacheKey}`;
+    return buildBackendUrl(`/api/tasks/${task.id}/video?v=${cacheKey}`);
   }, [task?.id, task?.trimmed_path, task?.updated_at]);
 
   // Poll download status until complete (works on ANY step, not just TRIM)

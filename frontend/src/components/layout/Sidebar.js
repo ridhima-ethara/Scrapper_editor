@@ -12,6 +12,7 @@ const adminLinks = [
   { to: "/users", icon: Users, label: "User Management" },
   { to: "/discovery", icon: Binoculars, label: "Video Discovery" },
   { to: "/submissions", icon: ListChecks, label: "Submissions" },
+  { to: "/exports", icon: VideoCamera, label: "Exports" },
   { to: "/analytics", icon: ChartBar, label: "Analytics" },
   { to: "/audit", icon: ClockCounterClockwise, label: "Audit Logs" },
   { to: "/settings", icon: GearSix, label: "Settings" },

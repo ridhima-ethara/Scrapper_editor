@@ -16,6 +16,7 @@ import logging
 import json
 import uuid
 import asyncio
+import math
 import subprocess
 import tempfile
 import re
@@ -35,7 +36,17 @@ from models import (
     ExportRequest, ServiceAccountUpload
 )
 from cron_job import VideoCronJob
-from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, upload_metadata_json, check_cookies_health, COOKIES_PATH, probe_audio_sample_rate, get_cookies_path
+from drive_utils import (
+    download_video,
+    trim_video_ffmpeg,
+    upload_to_drive,
+    upload_metadata_json,
+    check_cookies_health,
+    COOKIES_PATH,
+    probe_audio_sample_rate,
+    get_cookies_path,
+    validate_cookies_content,
+)
 from grammar import check_text as grammar_check_text, summarize as grammar_summarize, close_client as grammar_close_client
 from sourcing import assess_video, is_text_risky, query_variants, requires_animation
 from secure_store import encrypt_json, encrypt_text, decrypt_json, decrypt_text
@@ -60,6 +71,28 @@ cron_job = VideoCronJob(db)
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+DISCOVERY_SYNC_THRESHOLD = 200
+DISCOVERY_MAX_RESULTS = 5000
+DISCOVERY_MAX_QUERY_VARIANTS = 16
+DISCOVERY_PER_QUERY_CAP = 250
+DISCOVERY_QUERY_HEADROOM = 1.7
+DISCOVERY_ENRICH_CONCURRENCY = 6
+DISCOVERY_JOB_PROGRESS_EVERY = 25
+DISCOVERY_EXPORT_CAP = 25000
+
+
+def _cors_origins_from_env() -> list[str]:
+    origins: list[str] = []
+    for env_var in ("CORS_ORIGINS", "FRONTEND_URL", "FRONTEND_ORIGIN"):
+        raw = (os.environ.get(env_var) or "").strip()
+        if not raw:
+            continue
+        origins.extend(origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip())
+    return list(dict.fromkeys(origins))
+
+
+LOCAL_CORS_ORIGIN_REGEX = r"https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 
 # ─────────── Helper: Current User Dependency ───────────
 async def current_user_dep(request: Request):
@@ -136,6 +169,244 @@ def serialize_doc(doc):
 
 def serialize_docs(docs):
     return [serialize_doc(d) for d in docs]
+
+
+def _clamp_discovery_target(value: int) -> int:
+    return max(1, min(int(value or 1), DISCOVERY_MAX_RESULTS))
+
+
+def _discovery_query_limit(target: int) -> int:
+    return min(DISCOVERY_MAX_QUERY_VARIANTS, max(4, math.ceil(target / 175)))
+
+
+def _discovery_per_query(target: int, query_count: int) -> int:
+    return min(
+        DISCOVERY_PER_QUERY_CAP,
+        max(25, math.ceil((target * DISCOVERY_QUERY_HEADROOM) / max(query_count, 1))),
+    )
+
+
+async def _create_discovery_job(body: VideoDiscoveryRequest, user: dict) -> dict:
+    target = _clamp_discovery_target(body.max_results)
+    query_limit = _discovery_query_limit(target)
+    queries = query_variants(body.category, body.subcategory, body.description, limit=query_limit)
+    job = {
+        "id": str(uuid.uuid4()),
+        "category": body.category,
+        "subcategory": body.subcategory,
+        "description": body.description,
+        "requested_results": target,
+        "discovered_count": 0,
+        "processed_candidates": 0,
+        "raw_candidates": 0,
+        "queries_used": queries,
+        "query_count": len(queries),
+        "per_query": _discovery_per_query(target, len(queries)),
+        "status": "queued",
+        "created_by": user["_id"],
+        "created_by_email": user.get("email", ""),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "completed_at": None,
+        "error": "",
+    }
+    await db.discovery_jobs.insert_one(job)
+    return job
+
+
+async def _update_discovery_job(job_id: str, **fields) -> None:
+    fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.discovery_jobs.update_one({"id": job_id}, {"$set": fields})
+
+
+async def _build_candidate_document(
+    *,
+    video: dict,
+    query: str,
+    category: str,
+    subcategory: str,
+    description: str,
+) -> dict | None:
+    meta = await fetch_video_metadata(video["video_id"])
+    if not meta:
+        return None
+
+    passed, _reason = assess_video(meta)
+    if not passed:
+        return None
+
+    return {
+        "video_id": video["video_id"],
+        "youtube_url": meta.get("webpage_url") or video.get("youtube_url"),
+        "title": meta.get("title") or video.get("title", ""),
+        "channel_name": meta.get("channel") or meta.get("uploader") or video.get("channel_name", ""),
+        "duration": int(meta.get("duration") or 0),
+        "resolution": f"{int(meta.get('width') or 0)}x{int(meta.get('height') or 0)}",
+        "fps": int(round(float(meta.get("fps") or 0))),
+        "audio_sample_rate": int(meta.get("asr") or 0),
+        "aspect_ratio": "16:9",
+        "thumbnail_url": video.get("thumbnail_url") or (meta.get("thumbnail") or ""),
+        "category": category,
+        "subcategory": subcategory,
+        "description": description,
+        "status": "NEW",
+        "discovered_by": "manual",
+        "search_query": query,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _run_discovery_pipeline(
+    *,
+    category: str,
+    subcategory: str,
+    description: str,
+    max_results: int,
+    user: dict,
+    job_id: Optional[str] = None,
+) -> dict:
+    target = _clamp_discovery_target(max_results)
+    query_limit = _discovery_query_limit(target)
+    queries = query_variants(category, subcategory, description, limit=query_limit)
+    allow_animated = requires_animation(description, subcategory)
+    per_query = _discovery_per_query(target, len(queries))
+
+    if job_id:
+        await _update_discovery_job(
+            job_id,
+            status="running",
+            queries_used=queries,
+            query_count=len(queries),
+            per_query=per_query,
+        )
+
+    raw_candidates: list[tuple[dict, str]] = []
+    seen_ids: set[str] = set()
+
+    for query in queries:
+        search_timeout = 45 if per_query <= 50 else 90
+        results = await run_yt_search(query, max_results=per_query, timeout_seconds=search_timeout)
+        for video in results:
+            video_id = video.get("video_id")
+            if not video_id or video_id in seen_ids:
+                continue
+            seen_ids.add(video_id)
+
+            if await db.candidate_videos.find_one({"video_id": video_id}, {"_id": 1}):
+                continue
+
+            risky, _term = is_text_risky(
+                video.get("title", ""),
+                video.get("channel_name", ""),
+                video.get("description", ""),
+                allow_animated=allow_animated,
+            )
+            if risky:
+                continue
+
+            raw_candidates.append((video, query))
+
+        if job_id:
+            await _update_discovery_job(job_id, raw_candidates=len(raw_candidates))
+
+    discovered = 0
+    processed = 0
+
+    for start in range(0, len(raw_candidates), DISCOVERY_ENRICH_CONCURRENCY):
+        batch = raw_candidates[start:start + DISCOVERY_ENRICH_CONCURRENCY]
+        batch_results = await asyncio.gather(
+            *[
+                _build_candidate_document(
+                    video=video,
+                    query=query,
+                    category=category,
+                    subcategory=subcategory,
+                    description=description,
+                )
+                for video, query in batch
+            ],
+            return_exceptions=True,
+        )
+
+        for candidate in batch_results:
+            processed += 1
+            if isinstance(candidate, Exception) or not candidate:
+                continue
+            try:
+                await db.candidate_videos.insert_one(candidate)
+                discovered += 1
+            except Exception:
+                continue
+
+            if discovered >= target:
+                break
+
+        if job_id and (
+            processed % DISCOVERY_JOB_PROGRESS_EVERY == 0
+            or discovered >= target
+            or start + len(batch) >= len(raw_candidates)
+        ):
+            await _update_discovery_job(
+                job_id,
+                status="running",
+                discovered_count=discovered,
+                processed_candidates=processed,
+                raw_candidates=len(raw_candidates),
+            )
+
+        if discovered >= target:
+            break
+
+    details = f"Discovered {discovered} videos for {category}/{subcategory}"
+    await log_audit(user["_id"], user["email"], "VIDEO_DISCOVERY", details)
+
+    result = {
+        "mode": "sync" if not job_id else "async",
+        "discovered_count": discovered,
+        "queries_used": queries,
+        "requested_results": target,
+        "processed_candidates": processed,
+        "raw_candidates": len(raw_candidates),
+    }
+
+    if job_id:
+        await _update_discovery_job(
+            job_id,
+            status="completed",
+            discovered_count=discovered,
+            processed_candidates=processed,
+            raw_candidates=len(raw_candidates),
+            completed_at=datetime.now(timezone.utc).isoformat(),
+        )
+        result["job_id"] = job_id
+
+    return result
+
+
+async def _run_discovery_job(job_id: str, body: VideoDiscoveryRequest, user: dict) -> None:
+    try:
+        await _run_discovery_pipeline(
+            category=body.category,
+            subcategory=body.subcategory,
+            description=body.description,
+            max_results=body.max_results,
+            user=user,
+            job_id=job_id,
+        )
+        await log_audit(
+            user["_id"],
+            user["email"],
+            "VIDEO_DISCOVERY_JOB_COMPLETED",
+            f"Completed queued discovery job {job_id} for {body.category}/{body.subcategory}",
+        )
+    except Exception as exc:
+        logger.exception("Queued discovery job failed: %s", job_id)
+        await _update_discovery_job(
+            job_id,
+            status="failed",
+            error=str(exc)[:500],
+            completed_at=datetime.now(timezone.utc).isoformat(),
+        )
 
 
 # ══════════════════════════════════════════════════════
@@ -447,70 +718,42 @@ async def get_submissions(status: str = "APPROVED", user=Depends(admin_dep)):
 
 @api_router.post("/videos/discover")
 async def discover_videos(body: VideoDiscoveryRequest, user=Depends(admin_dep)):
-    queries = query_variants(body.category, body.subcategory, body.description, limit=4)
-    allow_animated = requires_animation(body.description, body.subcategory)
-    discovered = []
-    seen_ids = set()
-    per_query = max(1, body.max_results // max(len(queries), 1))
+    target = _clamp_discovery_target(body.max_results)
+    if target > DISCOVERY_SYNC_THRESHOLD:
+        job = await _create_discovery_job(body, user)
+        asyncio.create_task(_run_discovery_job(job["id"], body, user))
+        await log_audit(
+            user["_id"],
+            user["email"],
+            "VIDEO_DISCOVERY_QUEUED",
+            f"Queued discovery job {job['id']} for {body.category}/{body.subcategory} ({target} requested)",
+        )
+        return {
+            "mode": "async",
+            "job_id": job["id"],
+            "status": job["status"],
+            "target_results": target,
+            "queries_used": job["queries_used"],
+            "query_count": job["query_count"],
+            "per_query": job["per_query"],
+            "message": "Large discovery request queued. Poll the job status for progress.",
+        }
 
-    for query in queries:
-        if len(discovered) >= body.max_results:
-            break
-        try:
-            results = await run_yt_search(query, max_results=per_query)
-            for vid in results:
-                if len(discovered) >= body.max_results:
-                    break
-                video_id = vid.get("video_id")
-                if not video_id or video_id in seen_ids:
-                    continue
-                seen_ids.add(video_id)
+    return await _run_discovery_pipeline(
+        category=body.category,
+        subcategory=body.subcategory,
+        description=body.description,
+        max_results=target,
+        user=user,
+    )
 
-                if await db.candidate_videos.find_one({"video_id": video_id}):
-                    continue
 
-                risky, _term = is_text_risky(
-                    vid.get("title", ""),
-                    vid.get("channel_name", ""),
-                    vid.get("description", ""),
-                    allow_animated=allow_animated,
-                )
-                if risky:
-                    continue
-
-                meta = await fetch_video_metadata(video_id)
-                if not meta:
-                    continue
-
-                passed, _reason = assess_video(meta)
-                if not passed:
-                    continue
-
-                candidate = {
-                    "video_id": video_id,
-                    "youtube_url": meta.get("webpage_url") or vid.get("youtube_url"),
-                    "title": meta.get("title") or vid.get("title", ""),
-                    "channel_name": meta.get("channel") or meta.get("uploader") or vid.get("channel_name", ""),
-                    "duration": int(meta.get("duration") or 0),
-                    "resolution": f"{int(meta.get('width') or 0)}x{int(meta.get('height') or 0)}",
-                    "fps": int(round(float(meta.get("fps") or 0))),
-                    "audio_sample_rate": int(meta.get("asr") or 0),
-                    "aspect_ratio": "16:9",
-                    "thumbnail_url": vid.get("thumbnail_url") or (meta.get("thumbnail") or ""),
-                    "category": body.category,
-                    "subcategory": body.subcategory,
-                    "description": body.description,
-                    "status": "NEW",
-                    "discovered_by": "manual",
-                    "search_query": query,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }
-                await db.candidate_videos.insert_one(candidate)
-                discovered.append(video_id)
-        except Exception as e:
-            logger.error(f"Discovery error for query '{query}': {e}")
-    await log_audit(user["_id"], user["email"], "VIDEO_DISCOVERY", f"Discovered {len(discovered)} videos for {body.category}/{body.subcategory}")
-    return {"discovered_count": len(discovered), "queries_used": queries}
+@api_router.get("/videos/discover/jobs/{job_id}")
+async def get_discovery_job(job_id: str, user=Depends(admin_dep)):
+    job = await db.discovery_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Discovery job not found")
+    return job
 
 @api_router.get("/videos/candidates")
 async def list_candidate_videos(
@@ -562,7 +805,7 @@ def generate_search_queries(category: str, subcategory: str, description: str) -
     return query_variants(category, subcategory, description, limit=4)
 
 
-async def run_yt_search(query: str, max_results: int = 5) -> list:
+async def run_yt_search(query: str, max_results: int = 5, timeout_seconds: int = 45) -> list:
     from drive_utils import resolve_bin
     ytdlp = resolve_bin("yt-dlp")
     if not ytdlp:
@@ -584,7 +827,7 @@ async def run_yt_search(query: str, max_results: int = 5) -> list:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
         results = []
         for line in stdout.decode().strip().split('\n'):
             if line.strip():
@@ -1753,46 +1996,62 @@ async def export_data(body: ExportRequest, user=Depends(admin_dep)):
 
 @api_router.get("/export/candidate-videos")
 async def export_candidate_videos(
-    limit: int = 50,
+    format: str = "xlsx",
+    category: Optional[str] = None,
+    subcategory: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 0,
+    sampling: str = "all",
     user=Depends(admin_dep),
 ):
-    """Export currently-discovered candidate videos as Excel.
-
-    Round-robin samples across (category, subcategory) pairs so every available
-    subcategory gets representation. All listed videos have already passed the
-    discovery constraints (1080p-class, near-16:9, 48 kHz audio, >=30s, not live,
-    not Shorts, audio present, non-animated unless explicitly requested).
-    """
+    """Export discovered candidate videos with optional filters + sampling."""
     import io
     from collections import defaultdict
     import pandas as pd
 
-    target = max(1, min(int(limit), 500))
+    fmt = (format or "xlsx").lower().strip()
+    if fmt not in {"csv", "xlsx"}:
+        raise HTTPException(status_code=400, detail="Format must be csv or xlsx")
 
-    cands = await db.candidate_videos.find(
-        {"status": {"$in": ["NEW", "IN_REVIEW", "APPROVED"]}},
-        {"_id": 0},
-    ).sort("created_at", -1).to_list(5000)
+    sampling_mode = (sampling or "all").lower().strip()
+    if sampling_mode not in {"all", "balanced"}:
+        raise HTTPException(status_code=400, detail="Sampling must be all or balanced")
+
+    target = max(0, min(int(limit or 0), DISCOVERY_EXPORT_CAP))
+    query = {}
+    if category:
+        query["category"] = category
+    if subcategory:
+        query["subcategory"] = subcategory
+    if status and status.upper() != "ALL":
+        query["status"] = status.upper()
+
+    fetch_limit = target if target > 0 else DISCOVERY_EXPORT_CAP
+    cands = await db.candidate_videos.find(query, {"_id": 0}).sort("created_at", -1).to_list(fetch_limit)
 
     if not cands:
         raise HTTPException(status_code=404, detail="No candidate videos discovered yet")
 
-    buckets = defaultdict(list)
-    for v in cands:
-        buckets[(v.get("category"), v.get("subcategory"))].append(v)
+    if sampling_mode == "balanced":
+        target_size = target or len(cands)
+        buckets = defaultdict(list)
+        for v in cands:
+            buckets[(v.get("category"), v.get("subcategory"))].append(v)
 
-    picked = []
-    pair_keys = sorted(buckets.keys())
-    while len(picked) < target:
-        progress = False
-        for k in pair_keys:
-            if len(picked) >= target:
+        picked = []
+        pair_keys = sorted(buckets.keys())
+        while len(picked) < target_size:
+            progress = False
+            for key in pair_keys:
+                if len(picked) >= target_size:
+                    break
+                if buckets[key]:
+                    picked.append(buckets[key].pop(0))
+                    progress = True
+            if not progress:
                 break
-            if buckets[k]:
-                picked.append(buckets[k].pop(0))
-                progress = True
-        if not progress:
-            break
+    else:
+        picked = cands[:target] if target else cands
 
     rows = [{
         "Category": v.get("category"),
@@ -1816,24 +2075,32 @@ async def export_candidate_videos(
     summary_df = df.groupby(["Category", "Subcategory"]).size().reset_index(name="Count")
 
     output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="YouTube Links", index=False)
-        summary_df.to_excel(writer, sheet_name="Coverage Summary", index=False)
-        for sheet_name, frame in [("YouTube Links", df), ("Coverage Summary", summary_df)]:
-            ws = writer.sheets[sheet_name]
-            for i, col in enumerate(frame.columns, 1):
-                max_len = max([len(str(col))] + [len(str(v)) for v in frame[col].head(200).tolist()])
-                ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = min(max_len + 2, 60)
+    timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+    base_name = f"youtube_candidates_{timestamp}"
+    if fmt == "xlsx":
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            df.to_excel(writer, sheet_name="YouTube Links", index=False)
+            summary_df.to_excel(writer, sheet_name="Coverage Summary", index=False)
+            for sheet_name, frame in [("YouTube Links", df), ("Coverage Summary", summary_df)]:
+                ws = writer.sheets[sheet_name]
+                for i, col in enumerate(frame.columns, 1):
+                    max_len = max([len(str(col))] + [len(str(v)) for v in frame[col].head(200).tolist()])
+                    ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = min(max_len + 2, 60)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        filename = f"{base_name}.xlsx"
+    else:
+        output.write(df.to_csv(index=False).encode())
+        media_type = "text/csv"
+        filename = f"{base_name}.csv"
     output.seek(0)
 
-    filename = f"youtube_candidates_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.xlsx"
     await log_audit(
         user["_id"], user["email"], "CANDIDATE_EXPORT",
-        f"Exported {len(rows)} candidate links across {summary_df.shape[0]} (cat,sub) pairs",
+        f"Exported {len(rows)} candidate links as {fmt} ({sampling_mode} sampling)",
     )
     return StreamingResponse(
         output,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        media_type=media_type,
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
@@ -2073,7 +2340,8 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins_from_env(),
+    allow_origin_regex=LOCAL_CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -2090,6 +2358,8 @@ async def startup():
     await db.tasks.create_index("tasker_id")
     await db.tasks.create_index("status")
     await db.bypass_requests.create_index("id", unique=True)
+    await db.discovery_jobs.create_index("id", unique=True)
+    await db.discovery_jobs.create_index("status")
     await db.audit_logs.create_index("timestamp")
     await seed_admin(db)
     await seed_categories(db)
@@ -2325,16 +2595,74 @@ async def shutdown_db_client():
     await db.close()
 
 
-async def seed_service_account(database):
-    """Seed Google Drive service account from env if provided."""
-    existing = await database.settings.find_one({"key": "google_drive_service_account"})
-    if existing:
-        return
-    raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+def _resolve_local_secret_path(env_var: str) -> Optional[Path]:
+    raw_path = (os.environ.get(env_var) or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    if not path.is_absolute():
+        path = (ROOT_DIR / path).resolve()
+    return path
+
+
+def _load_service_account_from_env() -> Optional[dict]:
+    raw_json = (os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+    source = "GOOGLE_SERVICE_ACCOUNT_JSON"
     if not raw_json:
-        logger.info("No GOOGLE_SERVICE_ACCOUNT_JSON provided; Drive credentials must be configured in Settings")
+        file_path = _resolve_local_secret_path("GOOGLE_SERVICE_ACCOUNT_JSON_FILE")
+        if not file_path:
+            return None
+        if not file_path.exists():
+            logger.warning("GOOGLE_SERVICE_ACCOUNT_JSON_FILE does not exist: %s", file_path)
+            return None
+        raw_json = file_path.read_text(encoding="utf-8")
+        source = str(file_path)
+
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        logger.warning("Invalid Google Drive service account JSON from %s: %s", source, exc)
+        return None
+
+    required_keys = ("type", "client_email", "private_key", "token_uri")
+    missing_keys = [key for key in required_keys if not payload.get(key)]
+    if missing_keys:
+        logger.warning("Google Drive service account is missing required keys: %s", ", ".join(missing_keys))
+        return None
+    return payload
+
+
+def _load_local_cookies_content() -> Optional[str]:
+    raw_content = os.environ.get("YOUTUBE_COOKIES_CONTENT")
+    if raw_content and raw_content.strip():
+        return raw_content
+
+    file_path = _resolve_local_secret_path("YOUTUBE_COOKIES_FILE")
+    if not file_path:
+        default_path = Path(COOKIES_PATH)
+        if default_path.exists() and default_path.stat().st_size > 50:
+            file_path = default_path
+    if not file_path:
+        return None
+    if not file_path.exists():
+        logger.warning("YouTube cookies file does not exist: %s", file_path)
+        return None
+    return file_path.read_text(encoding="utf-8")
+
+
+async def seed_service_account(database):
+    """Seed Google Drive service account from env or a local JSON file."""
+    sa_json = _load_service_account_from_env()
+    if not sa_json:
+        existing = await database.settings.find_one({"key": "google_drive_service_account"})
+        if existing:
+            logger.info("Google Drive service account already configured in settings")
+        else:
+            logger.info(
+                "No GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_SERVICE_ACCOUNT_JSON_FILE provided; "
+                "Drive credentials must be configured in Settings"
+            )
         return
-    sa_json = json.loads(raw_json)
     await database.settings.update_one(
         {"key": "google_drive_service_account"},
         {"$set": {
@@ -2345,11 +2673,32 @@ async def seed_service_account(database):
         }},
         upsert=True
     )
-    logger.info("Google Drive service account seeded")
+    logger.info("Google Drive service account seeded from local config")
 
 
 async def restore_cookies(database):
-    """Restore cookies.txt from DB on startup (in case server restarted)."""
+    """Restore cookies.txt from local config or DB on startup."""
+    local_content = _load_local_cookies_content()
+    if local_content:
+        info = validate_cookies_content(local_content)
+        if not info["valid"]:
+            logger.error("Local YouTube cookies were not loaded: %s", info["message"])
+        else:
+            with open(COOKIES_PATH, 'w') as f:
+                f.write(local_content)
+            await database.settings.update_one(
+                {"key": "youtube_cookies"},
+                {"$set": {
+                    "key": "youtube_cookies",
+                    "content": None,
+                    "content_encrypted": encrypt_text(local_content),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }},
+                upsert=True
+            )
+            logger.info("YouTube cookies loaded from local config")
+            return
+
     cookies_doc = await database.settings.find_one({"key": "youtube_cookies"})
     encrypted_content = cookies_doc.get("content_encrypted") if cookies_doc else None
     plain_content = cookies_doc.get("content") if cookies_doc else None
