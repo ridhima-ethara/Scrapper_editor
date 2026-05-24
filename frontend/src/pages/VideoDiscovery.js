@@ -70,8 +70,9 @@ export default function VideoDiscovery() {
     setResult(null);
     setJob(null);
     try {
+      const requestedResults = Number.parseInt(maxResults, 10);
       const { data } = await api.post("/videos/discover", {
-        category, subcategory, description, max_results: maxResults
+        category, subcategory, description, max_results: Number.isFinite(requestedResults) ? requestedResults : 0
       });
       if (data.mode === "async") {
         setJob(data);

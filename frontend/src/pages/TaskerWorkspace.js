@@ -105,10 +105,9 @@ export default function TaskerWorkspace() {
   const wordCount = prompt.trim().split(/\s+/).filter(Boolean).length;
   const overLimit = wordCount > MAX_WORDS;
   const underLimit = wordCount < MIN_WORDS && wordCount > 0;
-  // QC freshness: a prompt that doesn't match the snapshot stored on the
-  // last linter run means QC must run again before submit.
-  const qcSnapshot = linterResult?.prompt_snapshot ?? null;
-  const qcStale = !!linterResult && qcSnapshot !== null && qcSnapshot !== prompt;
+  const effectiveLinter = linterResult || (task?.linter_result ?? null);
+  const qcSnapshot = effectiveLinter?.prompt_snapshot ?? null;
+  const qcStale = !!effectiveLinter && qcSnapshot !== null && qcSnapshot !== prompt;
 
   const loadTask = useCallback(async (id) => {
     try {
@@ -148,26 +147,25 @@ export default function TaskerWorkspace() {
     return buildBackendUrl(`/api/tasks/${task.id}/video?v=${cacheKey}`);
   }, [task?.id, task?.trimmed_path, task?.updated_at]);
 
-  // Poll download status until complete (works on ANY step, not just TRIM)
   useEffect(() => {
     if (!task || !task.id) return;
-    // Keep polling if download is in progress or just started
     if (task.download_status === "completed" || task.download_status === "failed") return;
-    if (!task.download_status || task.download_status === "downloading") {
-      const interval = setInterval(async () => {
-        try {
-          const { data } = await api.get(`/tasks/${task.id}/drive-status`);
-          if (data.download_status === "completed" || data.download_status === "failed") {
-            loadTask(task.id);
-          }
-        } catch (err) {
-          // Polling errors are recoverable — surface to dev tools but don't disrupt the UI.
-          console.warn("drive-status poll failed:", err.message);
+    if (!task.download_status && task.step !== "TRIM" && task.step !== "METADATA" && task.step !== "PROMPT_QC") return;
+    let active = true;
+    const interval = setInterval(async () => {
+      try {
+        const { data } = await api.get(`/tasks/${task.id}/drive-status`);
+        if (!active) return;
+        if (data.download_status === "completed" || data.download_status === "failed") {
+          clearInterval(interval);
+          loadTask(task.id);
         }
-      }, 3000);
-      return () => clearInterval(interval);
-    }
-  }, [task?.id, task?.download_status, loadTask]);
+      } catch (err) {
+        if (process.env.NODE_ENV === "development") console.warn("drive-status poll failed:", err.message);
+      }
+    }, 3000);
+    return () => { active = false; clearInterval(interval); };
+  }, [task?.id, task?.download_status, task?.step, loadTask]);
 
   const retryDownload = async () => {
     setLoading(true); setError("");
@@ -223,11 +221,12 @@ export default function TaskerWorkspace() {
 
   const rejectTask = async () => {
     setLoading(true); setError("");
+    const currentTask = task;
     try {
-      await api.post(`/tasks/${task.id}/reject-task`, { reason: rejectTaskReason, comment: rejectTaskComment });
+      await api.post(`/tasks/${currentTask.id}/reject-task`, { reason: rejectTaskReason, comment: rejectTaskComment });
       setSuccess("Task rejected.");
       setShowRejectTask(false);
-      setTimeout(() => autoNextTask(), 1500);
+      setTimeout(() => autoNextTask(currentTask), 1500);
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
     finally { setLoading(false); }
   };
@@ -236,8 +235,23 @@ export default function TaskerWorkspace() {
     setLoading(true); setError("");
     try {
       await api.post(`/tasks/${task.id}/metadata`, { topic, prompt, style, resolution: task.resolution || "1920x1080", fps: String(task.fps || "30") });
-      setSuccess("Metadata saved!");
-      loadTask(task.id);
+      setSuccess("Metadata saved! Running QC check...");
+      await loadTask(task.id);
+      setLintLoading(true);
+      try {
+        const { data } = await api.post(`/tasks/${task.id}/lint`, { prompt });
+        setLinterResult(data);
+        if (data.passed) {
+          setSuccess("Metadata saved & QC passed! You can now submit.");
+        } else {
+          setSuccess("");
+          setError(`QC found ${data.errors.length} issue(s). Fix them or request a bypass.`);
+        }
+      } catch (lintErr) {
+        setError(formatApiError(lintErr.response?.data?.detail));
+      } finally {
+        setLintLoading(false);
+      }
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
     finally { setLoading(false); }
   };
@@ -268,7 +282,6 @@ export default function TaskerWorkspace() {
 
     setLoading(true); setError("");
     try {
-      // Relevance check
       const { data: rel } = await api.post(`/tasks/${task.id}/validate-relevance`);
       if (!rel.passed) {
         const msgs = rel.issues.map(i => i.message).join(" ");
@@ -276,30 +289,28 @@ export default function TaskerWorkspace() {
         setLoading(false);
         return;
       }
-      // Submit — uploads to Drive + saves metadata
-      setSuccess("Submitting & uploading to Drive...");
+      setSuccess("Submitting...");
       const { data } = await api.post(`/tasks/${task.id}/submit`);
       setSuccess(data.message || "Submitted!");
-      setTimeout(() => autoNextTask(), 2000);
+      const currentTask = task;
+      setTimeout(() => autoNextTask(currentTask), 2000);
     } catch (err) { setError(formatApiError(err.response?.data?.detail)); }
     finally { setLoading(false); }
   };
 
-  const autoNextTask = async () => {
-    if (!task) return;
+  const autoNextTask = async (currentTask) => {
+    const t = currentTask || task;
+    if (!t) return;
     try {
-      const { data } = await api.post("/tasks/auto-next", { category: task.category, subcategory: task.subcategory, description: task.description || "" });
+      const { data } = await api.post("/tasks/auto-next", { category: t.category, subcategory: t.subcategory, description: t.description || "" });
       if (data.task) {
-        // Navigate to the new task within the workspace — URL change triggers state reset.
         navigate(`/workspace?task=${data.task.id}`);
         setSuccess(""); setError("");
       } else {
-        // No more tasks in this category — stay on the workspace and inform the user.
-        setSuccess("No more tasks available in this category. Pick a new category to continue.");
-        setTimeout(() => navigate("/workspace"), 1800);
+        setSuccess("No more tasks available in this category. Select a new category to continue.");
+        setTimeout(() => navigate("/workspace"), 2500);
       }
     } catch (err) {
-      // Do NOT bounce to the dashboard on transient errors — keep the user in the workspace.
       setError("Couldn't load the next task automatically. Click 'Next Task' to retry.");
     }
   };
@@ -351,7 +362,7 @@ export default function TaskerWorkspace() {
   if (!task) return <DashboardLayout title="Workspace"><div className="flex items-center justify-center h-64 text-slate-400"><Spinner size={20} className="animate-spin mr-2" /> Loading task...</div></DashboardLayout>;
 
   const step = task.step || "REVIEW";
-  const canSubmit = (linterResult?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.download_status === "completed" && !qcStale;
+  const canSubmit = (effectiveLinter?.passed || task.bypass_status === "APPROVED") && topic && prompt && !overLimit && !underLimit && task.download_status === "completed" && !qcStale;
   const trimmedDuration = trimEnd - trimStart;
 
   return (
@@ -623,7 +634,7 @@ export default function TaskerWorkspace() {
                   {overLimit && <p className="text-xs text-red-400 mt-1">Exceeds {MAX_WORDS} word limit.</p>}
                   {qcStale && !overLimit && (
                     <p data-testid="qc-stale-warning" className="text-xs text-amber-400 mt-1 flex items-center gap-1">
-                      <Warning size={10} weight="fill" /> Prompt edited — run Prompt QC again before submitting.
+                      <Warning size={10} weight="fill" /> Prompt edited — re-run QC before submitting.
                     </p>
                   )}
                   {underLimit && <p className="text-xs text-amber-400 mt-1">Minimum {MIN_WORDS} words required.</p>}
@@ -648,15 +659,15 @@ export default function TaskerWorkspace() {
                       {lintLoading ? <Spinner size={12} className="animate-spin" /> : <CheckCircle size={12} />} Run QC
                     </button>
                   </div>
-                  {linterResult && (
-                    <div className={`border rounded-xl p-4 ${linterResult.passed ? "bg-emerald-500/5 border-emerald-500/20" : "bg-red-500/5 border-red-500/20"}`}>
+                  {effectiveLinter && (
+                    <div className={`border rounded-xl p-4 ${effectiveLinter.passed ? "bg-emerald-500/5 border-emerald-500/20" : "bg-red-500/5 border-red-500/20"}`}>
                       <div className="flex items-center gap-2 mb-2">
-                        {linterResult.passed ? <CheckCircle size={14} className="text-emerald-400" /> : <Warning size={14} className="text-red-400" />}
-                        <span className={`text-sm font-semibold ${linterResult.passed ? "text-emerald-300" : "text-red-300"}`}>
-                          {linterResult.passed ? "All checks passed" : `${linterResult.errors.length} issue(s)`}
+                        {effectiveLinter.passed ? <CheckCircle size={14} className="text-emerald-400" /> : <Warning size={14} className="text-red-400" />}
+                        <span className={`text-sm font-semibold ${effectiveLinter.passed ? "text-emerald-300" : "text-red-300"}`}>
+                          {effectiveLinter.passed ? "All checks passed" : `${effectiveLinter.errors?.length ?? 0} issue(s)`}
                         </span>
                       </div>
-                      {linterResult.errors?.map((err, i) => (
+                      {effectiveLinter.errors?.map((err, i) => (
                         <div key={i} className="flex items-start gap-2 mt-2 text-sm">
                           <span className="font-mono text-[10px] bg-red-500/15 text-red-300 px-1.5 py-0.5 rounded">{err.type}</span>
                           <span className="text-white">{err.message}</span>
@@ -664,7 +675,7 @@ export default function TaskerWorkspace() {
                       ))}
                     </div>
                   )}
-                  {linterResult && !linterResult.passed && task.bypass_status !== "APPROVED" && !showBypass && (
+                  {effectiveLinter && !effectiveLinter.passed && task.bypass_status !== "APPROVED" && !showBypass && (
                     <button data-testid="request-bypass-button" onClick={() => setShowBypass(true)}
                       className="text-amber-400 hover:text-amber-300 text-xs flex items-center gap-1.5"><Warning size={12} /> Request QC Bypass</button>
                   )}
@@ -700,7 +711,7 @@ export default function TaskerWorkspace() {
               <CheckCircle size={48} className="text-emerald-400 mb-4" weight="fill" />
               <h3 className="text-lg font-bold text-white mb-2">{step === "QR_REVIEW" ? "Task Submitted" : "Task Completed"}</h3>
               <p className="text-sm text-slate-400 mb-4">{step === "QR_REVIEW" ? "Under QR review" : "Approved!"}</p>
-              <button onClick={autoNextTask} className="bg-teal-600 text-white rounded-lg font-semibold text-sm px-6 py-2.5 flex items-center gap-2 hover:bg-teal-500 transition-all">
+              <button onClick={() => autoNextTask(task)} className="bg-teal-600 text-white rounded-lg font-semibold text-sm px-6 py-2.5 flex items-center gap-2 hover:bg-teal-500 transition-all">
                 <SkipForward size={14} /> Next Task
               </button>
             </div>

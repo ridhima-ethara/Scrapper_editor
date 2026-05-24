@@ -27,6 +27,18 @@ def test_query_variants_allow_animation_only_when_explicit():
     assert all("-animation" not in q and "-animated" not in q for q in queries)
 
 
+def test_query_variants_expand_for_large_discovery_batches():
+    queries = query_variants(
+        "PERSON_EMOTING",
+        "Joy & Excitement",
+        "Laughter celebration surprise gifts and positive emotion with authentic audio",
+        limit=10,
+    )
+    assert len(queries) >= 6
+    assert len(set(queries)) == len(queries)
+    assert all("1080p" in query for query in queries)
+
+
 def test_assess_video_accepts_1080p_audio_video():
     passed, reason = assess_video({
         "webpage_url": "https://www.youtube.com/watch?v=abc123",

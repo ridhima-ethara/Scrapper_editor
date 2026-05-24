@@ -148,7 +148,7 @@ async def download_video(video_id, youtube_url):
         return cached[0]
 
     env = os.environ.copy()
-    env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
+    env["PATH"] = f"/root/.deno/bin:{os.path.expanduser('~')}/.deno/bin:{env.get('PATH', '')}"
     outtmpl = os.path.join(DOWNLOADS_DIR, f"{video_id}.%(ext)s")
     cookies = get_cookies_path()
 
@@ -319,7 +319,7 @@ async def probe_cookies_with_ytdlp(timeout_seconds: int = 12) -> dict:
         return {"status": "error", "message": "yt-dlp binary not found on this host"}
 
     env = os.environ.copy()
-    env["PATH"] = f"/root/.deno/bin:{env.get('PATH', '')}"
+    env["PATH"] = f"/root/.deno/bin:{os.path.expanduser('~')}/.deno/bin:{env.get('PATH', '')}"
     # Test against a known stable public video.
     cmd = [
         ytdlp,

@@ -4,9 +4,9 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# Ensure deno is in PATH for yt-dlp EJS solver
 import os as _os
-_os.environ["PATH"] = f"/root/.deno/bin:{_os.environ.get('PATH', '')}"
+_home = _os.path.expanduser("~")
+_os.environ["PATH"] = f"/root/.deno/bin:{_home}/.deno/bin:{_os.environ.get('PATH', '')}"
 
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
