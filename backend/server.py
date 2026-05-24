@@ -2327,7 +2327,25 @@ async def shutdown_db_client():
 
 async def seed_service_account(database):
     """Seed Google Drive service account from env if provided."""
-    return
+    existing = await database.settings.find_one({"key": "google_drive_service_account"})
+    if existing:
+        return
+    raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if not raw_json:
+        logger.info("No GOOGLE_SERVICE_ACCOUNT_JSON provided; Drive credentials must be configured in Settings")
+        return
+    sa_json = json.loads(raw_json)
+    await database.settings.update_one(
+        {"key": "google_drive_service_account"},
+        {"$set": {
+            "key": "google_drive_service_account",
+            "value": None,
+            "value_encrypted": encrypt_json(sa_json),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }},
+        upsert=True
+    )
+    logger.info("Google Drive service account seeded")
 
 
 async def restore_cookies(database):
