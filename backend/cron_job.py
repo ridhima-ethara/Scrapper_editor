@@ -23,6 +23,7 @@ from sourcing import (
     assess_video,
     is_text_risky,
     query_variants,
+    requires_animation,
 )
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,7 @@ class VideoCronJob:
     async def _discover_for(self, category: str, subcategory: str, description: str) -> int:
         """Run the full sourcing pipeline for one (cat, sub) pair."""
         queries = query_variants(category, subcategory, description, limit=4)
+        allow_animated = requires_animation(description, subcategory)
         seen_ids: set[str] = set()
         discovered = 0
 
@@ -160,6 +162,7 @@ class VideoCronJob:
                     vid.get("title", ""),
                     vid.get("channel_name", ""),
                     vid.get("description", ""),
+                    allow_animated=allow_animated,
                 )
                 if risky:
                     self._bump_reject("text_risk")

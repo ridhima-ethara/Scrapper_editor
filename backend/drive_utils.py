@@ -6,12 +6,16 @@ import logging
 import os
 import glob
 import shutil
+from pathlib import Path
+
+from secure_store import decrypt_json
 
 logger = logging.getLogger(__name__)
 
-DOWNLOADS_DIR = "/app/backend/downloads"
-TRIMMED_DIR = "/app/backend/trimmed"
-COOKIES_PATH = "/app/backend/cookies.txt"
+ROOT = Path(__file__).resolve().parent
+DOWNLOADS_DIR = str(ROOT / "downloads")
+TRIMMED_DIR = str(ROOT / "trimmed")
+COOKIES_PATH = str(ROOT / "cookies.txt")
 SHARED_DRIVE_ID = "0AO00gp5CeLMPUk9PVA"   # T2AV Video links (Shared Drive root)
 METADATA_FOLDER_NAME = "T2AV Meta Data"   # sibling subfolder created on demand
 
@@ -28,9 +32,25 @@ os.makedirs(TRIMMED_DIR, exist_ok=True)
 # after the first call, and re-resolve transparently if the cached path
 # disappears (e.g. container restart wipes ``/usr/bin/ffmpeg``).
 _BIN_CANDIDATES = {
-    "yt-dlp": ["/root/.venv/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"],
-    "ffmpeg": ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/ffmpeg/bin/ffmpeg"],
-    "ffprobe": ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe", "/opt/ffmpeg/bin/ffprobe"],
+    "yt-dlp": [
+        str(Path(__file__).resolve().parent / ".venv" / "bin" / "yt-dlp"),
+        "/root/.venv/bin/yt-dlp",
+        "/usr/local/bin/yt-dlp",
+        "/usr/bin/yt-dlp",
+        "/opt/homebrew/bin/yt-dlp",
+    ],
+    "ffmpeg": [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/opt/ffmpeg/bin/ffmpeg",
+    ],
+    "ffprobe": [
+        "/opt/homebrew/bin/ffprobe",
+        "/usr/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
+        "/opt/ffmpeg/bin/ffprobe",
+    ],
 }
 _BIN_CACHE: dict[str, str | None] = {}
 
@@ -544,7 +564,10 @@ async def upload_to_drive(db, file_path, filename, folder_name=None):
         return None, None
 
     try:
-        service = _build_drive_service(setting["value"])
+        service_account = setting.get("value")
+        if setting.get("value_encrypted"):
+            service_account = decrypt_json(setting["value_encrypted"])
+        service = _build_drive_service(service_account)
         file_metadata = {"name": filename, "parents": [SHARED_DRIVE_ID]}
         media = MediaFileUpload(file_path, mimetype="video/mp4", resumable=True)
         file = service.files().create(
@@ -577,7 +600,10 @@ async def upload_metadata_json(db, payload: dict, filename: str):
         return None, None
 
     try:
-        service = _build_drive_service(setting["value"])
+        service_account = setting.get("value")
+        if setting.get("value_encrypted"):
+            service_account = decrypt_json(setting["value_encrypted"])
+        service = _build_drive_service(service_account)
         folder_id = await _resolve_metadata_folder(db, service)
         if not folder_id:
             return None, None

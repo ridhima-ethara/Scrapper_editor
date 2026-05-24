@@ -1,10 +1,8 @@
 import bcrypt
 import jwt
 import os
-import secrets
 from datetime import datetime, timezone, timedelta
 from fastapi import HTTPException, Request
-from bson import ObjectId
 
 JWT_ALGORITHM = "HS256"
 
@@ -49,10 +47,9 @@ async def get_current_user(request: Request, db) -> dict:
         payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
         if payload.get("type") != "access":
             raise HTTPException(status_code=401, detail="Invalid token type")
-        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        user = await db.users.find_one({"_id": payload["sub"]})
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
-        user["_id"] = str(user["_id"])
         user.pop("password_hash", None)
         return user
     except jwt.ExpiredSignatureError:
@@ -71,6 +68,11 @@ async def check_brute_force(db, identifier: str):
     attempt = await db.login_attempts.find_one({"identifier": identifier})
     if attempt and attempt.get("count", 0) >= 5:
         locked_until = attempt.get("locked_until")
+        if isinstance(locked_until, str):
+            try:
+                locked_until = datetime.fromisoformat(locked_until.replace("Z", "+00:00"))
+            except ValueError:
+                locked_until = None
         if locked_until and datetime.now(timezone.utc) < locked_until:
             raise HTTPException(status_code=429, detail="Account locked. Try again in 15 minutes.")
         else:

@@ -37,6 +37,11 @@ UNIVERSAL_NEGATIVES = [
     "-promo",
     "-reaction",
     "-lyrics",
+    "-animation",
+    "-animated",
+    "-anime",
+    "-cartoon",
+    "-cgi",
 ]
 
 # Subcategory groups that share the same intent profile
@@ -50,6 +55,10 @@ SPORTS_SUBCATEGORIES = {
 ANIMATED_SUBCATEGORIES = {
     "Object & Character Speech",
 }
+
+ANIMATION_KEYWORDS = (
+    "animate", "animated", "animation", "anime", "cartoon", "cgi", "pixar", "3d render",
+)
 
 CATEGORY_HINTS: dict[str, dict[str, list[str]]] = {
     "AV_SYNC_SOUND_EFFECTS": {
@@ -87,14 +96,17 @@ def _hints_for(category: str, subcategory: str) -> Hints:
         # Sports footage we want is RAW: no commentary, no broadcast overlay.
         positive += ["raw footage", "no commentary", "ambient sound only"]
         negative += ["-commentary", "-highlights", "-broadcast", "-official", "-music"]
-    if subcategory in ANIMATED_SUBCATEGORIES:
-        positive += ["animation", "animated"]
-
     # de-duplicate while preserving order
     return Hints(
         positive=list(dict.fromkeys(positive)),
         negative=list(dict.fromkeys(negative + UNIVERSAL_NEGATIVES)),
     )
+
+
+def requires_animation(description: str = "", subcategory: str = "") -> bool:
+    """Only allow animated footage when the requirement explicitly asks for it."""
+    blob = f"{subcategory} {description}".lower()
+    return any(keyword in blob for keyword in ANIMATION_KEYWORDS)
 
 
 # ---------------------------------------------------------------------------
@@ -113,10 +125,16 @@ def query_variants(category: str, subcategory: str, description: str,
     short_desc = " ".join(desc_words[:5]).replace("—", " ").replace("–", " ").replace(",", "")
 
     hints = _hints_for(category, subcategory)
-    negatives_tail = " ".join(hints.negative)
+    allow_animated = requires_animation(description, subcategory)
+    negative_terms = list(hints.negative)
+    if allow_animated:
+        negative_terms = [term for term in negative_terms if term not in {
+            "-animation", "-animated", "-anime", "-cartoon", "-cgi",
+        }]
+    negatives_tail = " ".join(negative_terms)
 
     seeds: list[str] = []
-    if sub_clean in ANIMATED_SUBCATEGORIES:
+    if allow_animated:
         seeds.append(f"{sub_clean} animation cartoon 1080p")
         seeds.append(f"animated {short_desc} 1080p")
     elif subcategory in SPORTS_SUBCATEGORIES:
@@ -168,15 +186,19 @@ _RISK_TERMS = [
     r"\bscene\b", r"\bmovie\b", r"\bfilm\b",
     # reaction content
     r"\breaction\b", r"\breview\b",
+    # animated footage (disabled unless explicitly requested)
+    r"\banimation\b", r"\banimated\b", r"\banime\b", r"\bcartoon\b", r"\bcgi\b",
 ]
 _RISK_RE = re.compile("|".join(_RISK_TERMS), re.IGNORECASE)
 
 
-def is_text_risky(title: str, channel: str = "", description: str = "") -> tuple[bool, str]:
+def is_text_risky(title: str, channel: str = "", description: str = "", *, allow_animated: bool = False) -> tuple[bool, str]:
     """Return (risky, matched_term).  ``risky=True`` means reject."""
     blob = " ".join(filter(None, [title or "", channel or "", description or ""]))
     m = _RISK_RE.search(blob)
     if m:
+        if allow_animated and m.group(0).lower() in {"animation", "animated", "anime", "cartoon", "cgi"}:
+            return False, ""
         return True, m.group(0).lower()
     return False, ""
 
@@ -184,11 +206,11 @@ def is_text_risky(title: str, channel: str = "", description: str = "") -> tuple
 # ---------------------------------------------------------------------------
 # Technical assessment
 # ---------------------------------------------------------------------------
-ALLOWED_RESOLUTIONS = {(1920, 1080), (1280, 720)}
+TARGET_WIDTH_RANGE = range(1900, 1931)
+TARGET_HEIGHT_RANGE = range(1070, 1091)
 ALLOWED_FPS = {24, 25, 30, 50, 60}  # 50 included for PAL broadcast sources
 ALLOWED_ASR = {48000}               # 48 kHz is MANDATORY for all submissions
 MIN_DURATION_S = 30                 # long-form gate (anything shorter is usually a clip/short)
-MAX_DURATION_S = 60 * 60 * 2        # 2h hard ceiling — avoid 8h streams
 ALLOWED_ASPECT = (16, 9)
 
 
@@ -206,6 +228,31 @@ def _aspect_ok(width: int, height: int) -> bool:
     ratio = width / height
     target = ALLOWED_ASPECT[0] / ALLOWED_ASPECT[1]
     return abs(ratio - target) <= 0.03
+
+
+def _is_1080p_target(width: int, height: int) -> bool:
+    return width in TARGET_WIDTH_RANGE and height in TARGET_HEIGHT_RANGE
+
+
+def _has_audio(meta: dict) -> bool:
+    if not meta:
+        return False
+
+    top_level_codec = str(meta.get("acodec") or "").lower()
+    if top_level_codec and top_level_codec != "none":
+        return True
+
+    if int(meta.get("audio_channels") or 0) > 0:
+        return True
+
+    if int(meta.get("asr") or 0) > 0:
+        return True
+
+    for fmt in meta.get("formats") or []:
+        codec = str(fmt.get("acodec") or "").lower()
+        if codec and codec != "none":
+            return True
+    return False
 
 
 def assess_video(meta: dict) -> tuple[bool, str]:
@@ -226,13 +273,11 @@ def assess_video(meta: dict) -> tuple[bool, str]:
     duration = int(meta.get("duration") or 0)
     if duration < MIN_DURATION_S:
         return False, f"too short ({duration}s)"
-    if duration > MAX_DURATION_S:
-        return False, f"too long ({duration}s)"
 
     width = int(meta.get("width") or 0)
     height = int(meta.get("height") or 0)
-    if (width, height) not in ALLOWED_RESOLUTIONS:
-        return False, f"resolution {width}x{height} not in allowed set"
+    if not _is_1080p_target(width, height):
+        return False, f"resolution {width}x{height} is not 1080p-class"
 
     if not _aspect_ok(width, height):
         return False, "non-16:9 aspect"
@@ -241,8 +286,11 @@ def assess_video(meta: dict) -> tuple[bool, str]:
     if fps not in ALLOWED_FPS:
         return False, f"fps {fps} not in {sorted(ALLOWED_FPS)}"
 
+    if not _has_audio(meta):
+        return False, "no audio track detected"
+
     asr = int(meta.get("asr") or 0)
-    if asr and asr not in ALLOWED_ASR:
+    if asr not in ALLOWED_ASR:
         return False, f"audio sample rate {asr} not in {sorted(ALLOWED_ASR)}"
 
     return True, ""
@@ -255,9 +303,8 @@ def pick_best_format(formats: Iterable[dict]) -> dict | None:
     """Choose the highest-quality format that matches our allowed grid.
 
     Preference order:
-      1. 1920x1080 @ 30/60 fps with 48 kHz audio
-      2. 1920x1080 @ any allowed fps
-      3. 1280x720  @ any allowed fps
+      1. 1080p-class @ 30/60 fps with 48 kHz audio
+      2. 1080p-class @ any allowed fps
     """
     best = None
     best_score = -1
@@ -266,10 +313,10 @@ def pick_best_format(formats: Iterable[dict]) -> dict | None:
         h = int(f.get("height") or 0)
         fps = _round_fps(f.get("fps"))
         asr = int(f.get("asr") or 0)
-        if (w, h) not in ALLOWED_RESOLUTIONS or fps not in ALLOWED_FPS:
+        if not _is_1080p_target(w, h) or fps not in ALLOWED_FPS:
             continue
         score = 0
-        score += 100 if (w, h) == (1920, 1080) else 50
+        score += 100 if (w, h) == (1920, 1080) else 80
         score += 20 if fps in (30, 60) else 10
         score += 10 if asr == 48000 else 0
         if score > best_score:

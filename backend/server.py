@@ -11,8 +11,6 @@ _os.environ["PATH"] = f"/root/.deno/bin:{_os.environ.get('PATH', '')}"
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-from bson import ObjectId
 import os
 import logging
 import json
@@ -24,6 +22,7 @@ import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List
 
+from pgdb import PostgresDocumentDB
 from auth import (
     hash_password, verify_password, create_access_token, create_refresh_token,
     get_current_user, require_role, check_brute_force, record_failed_attempt,
@@ -36,13 +35,21 @@ from models import (
     ExportRequest, ServiceAccountUpload
 )
 from cron_job import VideoCronJob
-from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, upload_metadata_json, check_cookies_health, COOKIES_PATH, probe_audio_sample_rate
+from drive_utils import download_video, trim_video_ffmpeg, upload_to_drive, upload_metadata_json, check_cookies_health, COOKIES_PATH, probe_audio_sample_rate, get_cookies_path
 from grammar import check_text as grammar_check_text, summarize as grammar_summarize, close_client as grammar_close_client
+from sourcing import assess_video, is_text_risky, query_variants, requires_animation
+from secure_store import encrypt_json, encrypt_text, decrypt_json, decrypt_text
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+# PostgreSQL-backed document storage
+postgres_dsn = (
+    os.environ.get("DATABASE_URL")
+    or os.environ.get("POSTGRES_DSN")
+    or os.environ.get("POSTGRES_URL")
+)
+if not postgres_dsn:
+    raise RuntimeError("DATABASE_URL (or POSTGRES_DSN / POSTGRES_URL) is required")
+
+db = PostgresDocumentDB(postgres_dsn)
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -211,7 +218,7 @@ async def refresh_token(request: Request, response: Response):
         payload = pyjwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
         if payload.get("type") != "refresh":
             raise HTTPException(status_code=401, detail="Invalid token type")
-        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        user = await db.users.find_one({"_id": payload["sub"]})
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
         user_id = str(user["_id"])
@@ -259,7 +266,7 @@ async def bulk_assign_role(request: Request, user=Depends(admin_dep)):
     obj_ids = []
     for uid in user_ids:
         try:
-            obj_ids.append(ObjectId(uid))
+            obj_ids.append(str(uid))
         except Exception:
             continue
     if not obj_ids:
@@ -302,7 +309,7 @@ async def update_user_role(user_id: str, body: RoleUpdate, user=Depends(admin_de
         new_roles = seen
         # If the previously active role is still in the new set, keep it; otherwise
         # default to the first listed role.
-        target_user = await db.users.find_one({"_id": ObjectId(user_id)})
+        target_user = await db.users.find_one({"_id": user_id})
         if not target_user:
             raise HTTPException(status_code=404, detail="User not found")
         current_active = target_user.get("role")
@@ -316,12 +323,12 @@ async def update_user_role(user_id: str, body: RoleUpdate, user=Depends(admin_de
         raise HTTPException(status_code=400, detail="Provide 'role' or 'roles'")
 
     result = await db.users.update_one(
-        {"_id": ObjectId(user_id)},
+        {"_id": user_id},
         {"$set": {"role": active, "roles": new_roles}},
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
-    target = await db.users.find_one({"_id": ObjectId(user_id)})
+    target = await db.users.find_one({"_id": user_id})
     await log_audit(
         user["_id"], user["email"], "ROLE_ASSIGNED",
         f"Roles {new_roles} (active={active}) assigned to {target['email']}",
@@ -343,7 +350,7 @@ async def switch_role(request: Request, response: Response, user=Depends(current
     if new_role not in allowed:
         raise HTTPException(status_code=403, detail="You don't have that role")
 
-    await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"role": new_role}})
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"role": new_role}})
     access_token = create_access_token(user["_id"], user["email"], new_role)
     response.set_cookie(
         key="access_token", value=access_token,
@@ -356,7 +363,7 @@ async def switch_role(request: Request, response: Response, user=Depends(current
 async def update_user_status(user_id: str, body: StatusUpdate, user=Depends(admin_dep)):
     if body.status not in ["active", "inactive"]:
         raise HTTPException(status_code=400, detail="Invalid status")
-    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"status": body.status}})
+    result = await db.users.update_one({"_id": user_id}, {"$set": {"status": body.status}})
     if result.modified_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
     await log_audit(user["_id"], user["email"], "USER_STATUS_CHANGED", f"User {user_id} status changed to {body.status}")
@@ -369,10 +376,10 @@ async def reset_user_password(user_id: str, request: Request, user=Depends(admin
     if len(new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
     hashed = hash_password(new_password)
-    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"password_hash": hashed}})
+    result = await db.users.update_one({"_id": user_id}, {"$set": {"password_hash": hashed}})
     if result.modified_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
-    target_user = await db.users.find_one({"_id": ObjectId(user_id)})
+    target_user = await db.users.find_one({"_id": user_id})
     await log_audit(user["_id"], user["email"], "PASSWORD_RESET", f"Password reset for {target_user['email']}")
     return {"message": "Password updated"}
 
@@ -440,25 +447,70 @@ async def get_submissions(status: str = "APPROVED", user=Depends(admin_dep)):
 
 @api_router.post("/videos/discover")
 async def discover_videos(body: VideoDiscoveryRequest, user=Depends(admin_dep)):
-    queries = generate_search_queries(body.category, body.subcategory, body.description)
+    queries = query_variants(body.category, body.subcategory, body.description, limit=4)
+    allow_animated = requires_animation(body.description, body.subcategory)
     discovered = []
-    for query in queries[:5]:
+    seen_ids = set()
+    per_query = max(1, body.max_results // max(len(queries), 1))
+
+    for query in queries:
+        if len(discovered) >= body.max_results:
+            break
         try:
-            results = await run_yt_search(query, max_results=body.max_results // len(queries[:5]))
+            results = await run_yt_search(query, max_results=per_query)
             for vid in results:
-                existing = await db.candidate_videos.find_one({"video_id": vid["video_id"]})
-                if not existing:
-                    vid["category"] = body.category
-                    vid["subcategory"] = body.subcategory
-                    vid["description"] = body.description
-                    vid["status"] = "NEW"
-                    vid["created_at"] = datetime.now(timezone.utc).isoformat()
-                    await db.candidate_videos.insert_one(vid)
-                    discovered.append(vid["video_id"])
+                if len(discovered) >= body.max_results:
+                    break
+                video_id = vid.get("video_id")
+                if not video_id or video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+
+                if await db.candidate_videos.find_one({"video_id": video_id}):
+                    continue
+
+                risky, _term = is_text_risky(
+                    vid.get("title", ""),
+                    vid.get("channel_name", ""),
+                    vid.get("description", ""),
+                    allow_animated=allow_animated,
+                )
+                if risky:
+                    continue
+
+                meta = await fetch_video_metadata(video_id)
+                if not meta:
+                    continue
+
+                passed, _reason = assess_video(meta)
+                if not passed:
+                    continue
+
+                candidate = {
+                    "video_id": video_id,
+                    "youtube_url": meta.get("webpage_url") or vid.get("youtube_url"),
+                    "title": meta.get("title") or vid.get("title", ""),
+                    "channel_name": meta.get("channel") or meta.get("uploader") or vid.get("channel_name", ""),
+                    "duration": int(meta.get("duration") or 0),
+                    "resolution": f"{int(meta.get('width') or 0)}x{int(meta.get('height') or 0)}",
+                    "fps": int(round(float(meta.get("fps") or 0))),
+                    "audio_sample_rate": int(meta.get("asr") or 0),
+                    "aspect_ratio": "16:9",
+                    "thumbnail_url": vid.get("thumbnail_url") or (meta.get("thumbnail") or ""),
+                    "category": body.category,
+                    "subcategory": body.subcategory,
+                    "description": body.description,
+                    "status": "NEW",
+                    "discovered_by": "manual",
+                    "search_query": query,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                await db.candidate_videos.insert_one(candidate)
+                discovered.append(video_id)
         except Exception as e:
             logger.error(f"Discovery error for query '{query}': {e}")
     await log_audit(user["_id"], user["email"], "VIDEO_DISCOVERY", f"Discovered {len(discovered)} videos for {body.category}/{body.subcategory}")
-    return {"discovered_count": len(discovered), "queries_used": queries[:5]}
+    return {"discovered_count": len(discovered), "queries_used": queries}
 
 @api_router.get("/videos/candidates")
 async def list_candidate_videos(
@@ -484,39 +536,30 @@ async def get_categories(user=Depends(current_user_dep)):
     cats = await db.categories.find({}, {"_id": 0}).to_list(200)
     if cats:
         return cats
-    # Fallback: aggregate from candidate_videos
-    pipeline = [
-        {"$group": {"_id": {"category": "$category", "subcategory": "$subcategory", "description": "$description"}}},
-        {"$group": {
-            "_id": "$_id.category",
-            "subcategories": {"$addToSet": {"subcategory": "$_id.subcategory", "description": "$_id.description"}}
-        }}
-    ]
-    results = await db.candidate_videos.aggregate(pipeline).to_list(100)
-    categories = {}
-    for r in results:
-        cat = r["_id"]
-        categories[cat] = [{"subcategory": s["subcategory"], "description": s["description"]} for s in r["subcategories"]]
-    return categories
+    # Fallback: derive the category list in Python from candidate_videos.
+    videos = await db.candidate_videos.find({}, {"_id": 0}).to_list(5000)
+    seen = set()
+    derived = []
+    for video in videos:
+        key = (
+            video.get("category", ""),
+            video.get("subcategory", ""),
+            video.get("description", ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        derived.append({
+            "category": key[0],
+            "subcategory": key[1],
+            "description": key[2],
+        })
+    return derived
 
 
 def generate_search_queries(category: str, subcategory: str, description: str) -> list:
-    """Generate short, focused search queries from category data."""
-    # Extract key phrases from description (first few words or key terms)
-    desc_words = description.split()
-    short_desc = " ".join(desc_words[:6]) if len(desc_words) > 6 else description
-    # Remove special chars that confuse search
-    short_desc = short_desc.replace("—", " ").replace("–", " ").replace(",", "")
-    sub_clean = subcategory.replace("&", "and")
-
-    queries = [
-        f"{sub_clean} {short_desc}",
-        f"{sub_clean} video footage",
-        f"{sub_clean} compilation",
-        f"{sub_clean} real footage 1080p",
-        f"{sub_clean} professional video",
-    ]
-    return queries
+    """Backward-compatible alias for the shared sourcing query builder."""
+    return query_variants(category, subcategory, description, limit=4)
 
 
 async def run_yt_search(query: str, max_results: int = 5) -> list:
@@ -534,6 +577,9 @@ async def run_yt_search(query: str, max_results: int = 5) -> list:
         "--no-warnings",
         "--quiet"
     ]
+    cookies = get_cookies_path()
+    if cookies:
+        cmd.extend(["--cookies", cookies])
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -559,6 +605,7 @@ async def run_yt_search(query: str, max_results: int = 5) -> list:
                         "youtube_url": data.get("url", data.get("webpage_url", f"https://www.youtube.com/watch?v={data.get('id', '')}")),
                         "title": data.get("title", ""),
                         "channel_name": data.get("channel", data.get("uploader", "")),
+                        "description": data.get("description", "") or "",
                         "duration": data.get("duration", 0) or 0,
                         "resolution": f"{data.get('width', 0) or 0}x{data.get('height', 0) or 0}",
                         "fps": data.get("fps", 0) or 0,
@@ -577,6 +624,54 @@ async def run_yt_search(query: str, max_results: int = 5) -> list:
     except Exception as e:
         logger.error(f"yt-dlp search error: {e}")
         return []
+
+
+async def fetch_video_metadata(video_id: str) -> dict | None:
+    """Fetch full yt-dlp metadata for the shared manual-discovery pipeline."""
+    from drive_utils import resolve_bin
+
+    ytdlp = resolve_bin("yt-dlp")
+    if not ytdlp:
+        logger.error("yt-dlp binary not found — metadata enrichment disabled")
+        return None
+
+    cmd = [
+        ytdlp,
+        f"https://www.youtube.com/watch?v={video_id}",
+        "--dump-json",
+        "--no-download",
+        "--no-warnings",
+        "--quiet",
+        "--skip-download",
+    ]
+    cookies = get_cookies_path()
+    if cookies:
+        cmd.extend(["--cookies", cookies])
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        payload = stdout.decode().strip()
+        if not payload:
+            logger.debug("Metadata enrichment empty for %s: %s", video_id, stderr.decode()[:200])
+            return None
+        for line in payload.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+        return None
+    except asyncio.TimeoutError:
+        logger.error("yt-dlp metadata timed out for: %s", video_id)
+        return None
+    except Exception as e:
+        logger.error("yt-dlp metadata error for %s: %s", video_id, e)
+        return None
 
 
 # ══════════════════════════════════════════════════════
@@ -1394,7 +1489,7 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
             "approved_at": datetime.now(timezone.utc).isoformat()
         }
         await db.approved_videos.insert_one(approved_record)
-        await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_completed": 1}})
+        await db.users.update_one({"_id": task["tasker_id"]}, {"$inc": {"tasks_completed": 1}})
         audit_msg = f"Task {task_id} approved, saved to approved_videos"
         if edits_applied:
             audit_msg += f" (QR edits: {', '.join(edits_applied)})"
@@ -1431,7 +1526,7 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
             "remarks": body.remarks,
             "created_at": datetime.now(timezone.utc).isoformat()
         })
-        await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_rejected": 1}})
+        await db.users.update_one({"_id": task["tasker_id"]}, {"$inc": {"tasks_rejected": 1}})
         await log_audit(user["_id"], user["email"], "PROMPT_REJECTED", f"Task {task_id} prompt rejected: {body.remarks}")
         await notify_user(
             task.get("tasker_id"),
@@ -1463,7 +1558,7 @@ async def qr_review_task(task_id: str, body: QRReviewAction, user=Depends(qr_dep
             "rejected_at": datetime.now(timezone.utc).isoformat()
         })
         await db.candidate_videos.update_one({"video_id": task["video_id"]}, {"$set": {"status": "BLACKLISTED"}})
-        await db.users.update_one({"_id": ObjectId(task["tasker_id"])}, {"$inc": {"tasks_rejected": 1}})
+        await db.users.update_one({"_id": task["tasker_id"]}, {"$inc": {"tasks_rejected": 1}})
         await log_audit(user["_id"], user["email"], "VIDEO_REJECTED_QR", f"Task {task_id} video rejected: {body.remarks}")
         await notify_user(
             task.get("tasker_id"),
@@ -1665,7 +1760,8 @@ async def export_candidate_videos(
 
     Round-robin samples across (category, subcategory) pairs so every available
     subcategory gets representation. All listed videos have already passed the
-    discovery constraints (1080p/720p, 16:9, 48 kHz audio, 30s-2h, not live).
+    discovery constraints (1080p-class, near-16:9, 48 kHz audio, >=30s, not live,
+    not Shorts, audio present, non-animated unless explicitly requested).
     """
     import io
     from collections import defaultdict
@@ -1761,7 +1857,12 @@ async def setup_drive(body: ServiceAccountUpload, user=Depends(admin_dep)):
     try:
         await db.settings.update_one(
             {"key": "google_drive_service_account"},
-            {"$set": {"key": "google_drive_service_account", "value": body.service_account_json, "updated_at": datetime.now(timezone.utc).isoformat()}},
+            {"$set": {
+                "key": "google_drive_service_account",
+                "value": None,
+                "value_encrypted": encrypt_json(body.service_account_json),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }},
             upsert=True
         )
         await log_audit(user["_id"], user["email"], "DRIVE_SETUP", "Google Drive service account configured")
@@ -1773,8 +1874,10 @@ async def setup_drive(body: ServiceAccountUpload, user=Depends(admin_dep)):
 async def drive_status(user=Depends(admin_dep)):
     setting = await db.settings.find_one({"key": "google_drive_service_account"})
     cookies_health = await check_cookies_health()
+    configured = bool(setting and (setting.get("value_encrypted") or setting.get("value")))
     return {
-        "drive_configured": setting is not None,
+        "drive_configured": configured,
+        "configured": configured,
         "cookies": cookies_health
     }
 
@@ -1805,7 +1908,12 @@ async def upload_cookies(request: Request, user=Depends(admin_dep)):
     # Store backup in DB
     await db.settings.update_one(
         {"key": "youtube_cookies"},
-        {"$set": {"key": "youtube_cookies", "content": content, "updated_at": datetime.now(timezone.utc).isoformat()}},
+        {"$set": {
+            "key": "youtube_cookies",
+            "content": None,
+            "content_encrypted": encrypt_text(content),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }},
         upsert=True
     )
 
@@ -1897,8 +2005,11 @@ async def get_drive_service():
     setting = await db.settings.find_one({"key": "google_drive_service_account"})
     if not setting:
         return None
+    service_account_value = setting.get("value")
+    if setting.get("value_encrypted"):
+        service_account_value = decrypt_json(setting["value_encrypted"])
     creds = service_account.Credentials.from_service_account_info(
-        setting["value"],
+        service_account_value,
         scopes=["https://www.googleapis.com/auth/drive"]
     )
     return build('drive', 'v3', credentials=creds)
@@ -1970,6 +2081,7 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup():
+    await db.connect()
     await db.users.create_index("email", unique=True)
     await db.login_attempts.create_index("identifier")
     await db.candidate_videos.create_index("video_id", unique=True)
@@ -2147,7 +2259,8 @@ async def backfill_user_roles(database):
     """
     cursor = database.users.find({"roles": {"$exists": False}}, {"_id": 1, "role": 1})
     count = 0
-    async for u in cursor:
+    users = await cursor.to_list(10000)
+    for u in users:
         primary = u.get("role") or "pending"
         await database.users.update_one({"_id": u["_id"]}, {"$set": {"roles": [primary]}})
         count += 1
@@ -2209,30 +2322,27 @@ async def seed_categories(database):
 async def shutdown_db_client():
     await cron_job.stop()
     await grammar_close_client()
-    client.close()
+    await db.close()
 
 
 async def seed_service_account(database):
-    """Seed Google Drive service account."""
+    """Seed Google Drive service account from env if provided."""
     existing = await database.settings.find_one({"key": "google_drive_service_account"})
     if existing:
         return
-    sa_json = {
-        "type": "service_account",
-        "project_id": "example-project",
-        "private_key_id": "REDACTED_PRIVATE_KEY_ID",
-        "private_key": "REDACTED_PRIVATE_KEY",
-        "client_email": "service-account@example-project.iam.gserviceaccount.com",
-        "client_id": "REDACTED_CLIENT_ID",
-        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-        "token_uri": "https://oauth2.googleapis.com/token",
-        "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-        "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/service-account%40example-project.iam.gserviceaccount.com",
-        "universe_domain": "googleapis.com"
-    }
+    raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if not raw_json:
+        logger.info("No GOOGLE_SERVICE_ACCOUNT_JSON provided; Drive credentials must be configured in Settings")
+        return
+    sa_json = json.loads(raw_json)
     await database.settings.update_one(
         {"key": "google_drive_service_account"},
-        {"$set": {"key": "google_drive_service_account", "value": sa_json, "updated_at": datetime.now(timezone.utc).isoformat()}},
+        {"$set": {
+            "key": "google_drive_service_account",
+            "value": None,
+            "value_encrypted": encrypt_json(sa_json),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }},
         upsert=True
     )
     logger.info("Google Drive service account seeded")
@@ -2241,9 +2351,16 @@ async def seed_service_account(database):
 async def restore_cookies(database):
     """Restore cookies.txt from DB on startup (in case server restarted)."""
     cookies_doc = await database.settings.find_one({"key": "youtube_cookies"})
-    if cookies_doc and cookies_doc.get("content"):
+    encrypted_content = cookies_doc.get("content_encrypted") if cookies_doc else None
+    plain_content = cookies_doc.get("content") if cookies_doc else None
+    try:
+        content = decrypt_text(encrypted_content) if encrypted_content else plain_content
+    except Exception as exc:
+        logger.error("Failed to decrypt stored YouTube cookies: %s", exc)
+        content = None
+    if content:
         with open(COOKIES_PATH, 'w') as f:
-            f.write(cookies_doc["content"])
+            f.write(content)
         logger.info("YouTube cookies restored from DB")
     else:
         logger.info("No YouTube cookies configured")
