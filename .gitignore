@@ -78,12 +78,21 @@ agenthub/agents/youtube/db
 
 memory/test_credentials.md
 
-# Mobile development
+# Frontend/local dev caches
 android-sdk/frontend/node_modules/.cache/default-development/0.pack
 frontend/node_modules/.cache/default-development/0.pack
-backend/downloads/mjPNVa-bXBs.mp4
-backend/downloads/utXfKRoybYg.mp4
-backend/downloads/cHfjIzHZr-g.f137.mp4.part
+
+# Runtime media and generated artifacts
+.playwright-mcp/
+backend/cookies.txt
+backend/downloads/
+backend/trimmed/
+backend/youtube_links_export.xlsx
+frontend/public/youtube_links_export.xlsx
+youtube_links_export.xlsx
+dashboard-screenshot.png
+
+# Local env and secrets
 .env
 .env.*
 *.env
