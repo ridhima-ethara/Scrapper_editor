@@ -16,6 +16,7 @@ rules can be unit-tested and reused by the on-demand assignment flow.
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timezone
 
 from drive_utils import get_cookies_path, resolve_bin
@@ -23,9 +24,12 @@ from sourcing import (
     assess_video,
     is_text_risky,
     is_text_relevant,
+    normalize_media_metadata,
     query_variants,
+    query_negative_terms,
     risk_term_allowlist,
     requires_animation,
+    score_text_relevance,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,6 +142,7 @@ class VideoCronJob:
     async def _discover_for(self, category: str, subcategory: str, description: str) -> int:
         """Run the full sourcing pipeline for one (cat, sub) pair."""
         queries = query_variants(category, subcategory, description, limit=4)
+        neg_terms = query_negative_terms(category, subcategory, description)
         allow_animated = requires_animation(description, subcategory)
         allowed_terms = risk_term_allowlist(category, subcategory, description)
         seen_ids: set[str] = set()
@@ -147,9 +152,8 @@ class VideoCronJob:
             if not self.running:
                 break
 
-            search_results = await self._yt_search(query, max_results=6)
+            search_results = await self._yt_search(query, max_results=8)
 
-            # Stage 1: cheap text-risk reject + dedupe
             survivors = []
             for vid in search_results:
                 vid_id = vid.get("video_id")
@@ -159,6 +163,17 @@ class VideoCronJob:
 
                 if await self.db.candidate_videos.find_one({"video_id": vid_id}, {"_id": 1}):
                     self._bump_reject("duplicate")
+                    continue
+
+                title_lower = (vid.get("title") or "").lower()
+                chan_lower = (vid.get("channel_name") or "").lower()
+                neg_hit = next(
+                    (t for t in neg_terms if t in title_lower or t in chan_lower),
+                    None,
+                )
+                if neg_hit:
+                    self._bump_reject("text_risk")
+                    logger.debug("Rejected %s (negative term '%s')", vid_id, neg_hit)
                     continue
 
                 risky, term = is_text_risky(
@@ -180,23 +195,59 @@ class VideoCronJob:
                     vid.get("title", ""),
                     vid.get("channel_name", ""),
                     vid.get("description", ""),
+                    strict=False,
                 )
                 if not relevant:
                     self._bump_reject("category_mismatch")
-                    logger.debug("Rejected %s (category mismatch: %s)", vid_id, reason)
+                    logger.debug("Rejected %s (mismatch: %s)", vid_id, reason)
                     continue
-                survivors.append(vid)
 
-            # Cap enrichment per query — metadata fetch is the slow step.
-            survivors = survivors[:3]
+                relevance_score = score_text_relevance(
+                    category, subcategory, description,
+                    vid.get("title", ""), vid.get("channel_name", ""), vid.get("description", ""),
+                )
+                survivors.append((relevance_score, vid))
 
-            # Stage 2: enrich with real metadata, then assess against hard rules.
-            for vid in survivors:
+            survivors.sort(key=lambda item: item[0], reverse=True)
+            survivors = survivors[:4]
+
+            for _score, vid in survivors:
                 if not self.running:
                     break
                 meta = await self._yt_metadata(vid["video_id"])
                 if not meta:
                     self._bump_reject("enrich_fail")
+                    continue
+                meta = normalize_media_metadata(meta)
+
+                meta_description = " ".join(filter(None, [
+                    meta.get("description", "") or "",
+                    " ".join(meta.get("tags") or []),
+                    " ".join(meta.get("categories") or []),
+                ]))
+
+                risky, term = is_text_risky(
+                    meta.get("title") or vid.get("title", ""),
+                    meta.get("channel") or meta.get("uploader") or vid.get("channel_name", ""),
+                    meta_description,
+                    allow_animated=allow_animated,
+                    allowed_terms=allowed_terms,
+                )
+                if risky:
+                    self._bump_reject("text_risk")
+                    logger.debug("Rejected %s after enrich (text risk: %s)", vid["video_id"], term)
+                    continue
+
+                relevant, reason = is_text_relevant(
+                    category, subcategory, description,
+                    meta.get("title") or vid.get("title", ""),
+                    meta.get("channel") or meta.get("uploader") or vid.get("channel_name", ""),
+                    meta_description,
+                    strict=True,
+                )
+                if not relevant:
+                    self._bump_reject("category_mismatch")
+                    logger.debug("Rejected %s after enrich (category mismatch: %s)", vid["video_id"], reason)
                     continue
 
                 passed, reason = assess_video(meta)
@@ -205,7 +256,6 @@ class VideoCronJob:
                     logger.debug("Rejected %s (tech: %s)", vid["video_id"], reason)
                     continue
 
-                # Build the final candidate doc using the real (post-enrichment) metadata
                 doc = {
                     "video_id": vid["video_id"],
                     "youtube_url": meta.get("webpage_url") or vid.get("youtube_url"),
@@ -229,10 +279,8 @@ class VideoCronJob:
                     await self.db.candidate_videos.insert_one(doc)
                     discovered += 1
                 except Exception:
-                    # Duplicate key (race vs another cron tick)
                     self._bump_reject("duplicate")
 
-            # Small delay between queries to avoid rate limits
             await asyncio.sleep(3)
 
         return discovered
@@ -243,8 +291,13 @@ class VideoCronJob:
             self.stats["reject_breakdown"][reason] += 1
 
     # ---------------------------------------------------------------- yt-dlp
-    async def _yt_search(self, query, max_results=6):
-        """Flat ytsearch — fast, returns titles + IDs only."""
+    def _yt_env(self) -> dict:
+        home = os.path.expanduser("~")
+        env = os.environ.copy()
+        env["PATH"] = f"/root/.deno/bin:{home}/.deno/bin:{env.get('PATH', '')}"
+        return env
+
+    async def _yt_search(self, query, max_results=8):
         ytdlp = resolve_bin("yt-dlp")
         if not ytdlp:
             logger.error("yt-dlp binary not found — skipping search")
@@ -265,6 +318,7 @@ class VideoCronJob:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=self._yt_env(),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=45)
             results = []
@@ -300,7 +354,6 @@ class VideoCronJob:
             return []
 
     async def _yt_metadata(self, video_id: str) -> dict | None:
-        """Fetch full metadata for a single video (width/height/fps/asr/duration)."""
         ytdlp = resolve_bin("yt-dlp")
         if not ytdlp:
             return None
@@ -320,6 +373,7 @@ class VideoCronJob:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=self._yt_env(),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
             out = stdout.decode().strip()

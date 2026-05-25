@@ -35,8 +35,15 @@ UNIVERSAL_NEGATIVES = [
     "-trailer",
     "-teaser",
     "-promo",
+    "-walkthrough",
+    "-playthrough",
+    "-livestream",
     "-reaction",
     "-lyrics",
+    "-compilation",
+    "-montage",
+    "-meme",
+    "-status",
     "-animation",
     "-animated",
     "-anime",
@@ -81,6 +88,156 @@ ANIMATION_KEYWORDS = (
     "animate", "animated", "animation", "anime", "cartoon", "cgi", "pixar", "3d render",
 )
 
+GENERIC_LABEL_STOPWORDS = {
+    "and", "or", "the", "of", "with", "for", "in", "on", "at", "to", "from",
+    "speech", "sounds", "effects", "contexts", "settings", "clips", "moments",
+}
+
+SPEECH_TERMS = (
+    "talk", "talking", "speak", "speaking", "conversation", "dialogue", "chat",
+    "discussion", "interview", "monologue", "speech", "narration", "voiceover",
+    "voice over", "presenting", "presentation", "debate",
+)
+
+EMOTION_TERMS = (
+    "emotion", "emotional", "reaction", "expression", "happy", "happiness", "joy",
+    "excited", "excitement", "laugh", "laughter", "cry", "crying", "tears",
+    "grief", "sad", "sadness", "angry", "anger", "furious", "frustrated",
+    "fear", "scared", "surprised", "surprise", "disgust", "uncomfortable",
+    "hugging", "smiling", "screaming", "cheering",
+    "joyful", "overjoyed", "thrilled", "elated", "delighted", "ecstatic",
+    "heartbroken", "devastated", "upset", "shocked", "horrified", "outraged",
+    "nervous", "anxious", "overwhelmed", "moved", "touched", "astonished",
+    "good news", "bad news", "reveal", "announcement", "birthday",
+)
+
+HUMAN_REACTION_TERMS = (
+    "reaction", "reacts", "reacting", "expression", "face", "facial", "eyes",
+    "smile", "smiling", "laugh", "laughing", "cry", "crying", "tears", "hug",
+    "hugging", "jumping", "cheering", "gasp", "gasping", "scream", "screaming",
+    "celebration", "celebrating", "surprised", "shock", "startled", "wincing",
+    "recoiling", "cringing",
+)
+
+ACTION_CONTEXT_TERMS = (
+    "sport", "sports", "athlete", "action", "race", "racing", "fight", "fighting",
+    "match", "competition", "tournament", "championship", "training", "sparring",
+    "dance", "choreography", "stunt", "parkour", "skateboarding", "surfing",
+    "boxing", "mma", "wrestling", "cycling", "running", "swimming", "skiing",
+    "gymnastics", "rowing", "badminton", "tennis", "archery", "golf", "climbing",
+    "bmx", "freerunning", "skate", "skater", "trail", "downhill", "slalom",
+    "motocross", "drift", "drifting", "jump", "flip", "trick", "raw run",
+    "speed", "mph", "kph", "km/h", "sprint", "dash", "obstacle",
+)
+
+SOUND_CONTEXT_TERMS = (
+    "audio", "sound", "sounds", "ambient", "foley", "sizzle", "sizzling",
+    "impact", "collision", "footstep", "footsteps", "rain", "wind", "thunder",
+    "kitchen", "cooking", "mechanical", "engine", "gears", "tool", "buzzing",
+    "crackling", "dripping", "whisper", "asmr",
+    "crash", "slam", "bounce", "bang", "thud", "crack", "pop", "click",
+    "splash", "drip", "tap", "rattle", "rumble", "hiss", "squeak", "roar",
+    "effect", "sfx", "noise", "recording",
+)
+
+COMMON_OFF_TOPIC_TERMS = (
+    "walkthrough", "playthrough", "gaming", "gameplay", "video game", "tutorial",
+    "how to", "lesson", "review", "explained", "recap", "demo reel",
+    "acting reel", "commercial demo", "fan edit", "meme", "status",
+)
+
+CATEGORY_BLOCKED_TERMS: dict[str, tuple[str, ...]] = {
+    "AV_SYNC_SOUND_EFFECTS": (
+        "music video", "lyric video", "royalty free", "free download",
+        "sound effect pack", "sound effects pack", "template",
+    ),
+    "MULTI_SPEAKER_DIALOGUE": COMMON_OFF_TOPIC_TERMS + (
+        "voice acting demo", "dub", "dubbed", "subtitled conversation",
+    ),
+    "HIGH_MOTION_ACTION": COMMON_OFF_TOPIC_TERMS + (
+        "podcast", "interview", "talk show", "news panel",
+    ),
+    "PERSON_EMOTING": (
+        "stock footage", "royalty free", "green screen", "greenscreen",
+        "template", "meme", "status",
+    ),
+}
+
+SUBCATEGORY_REQUIRED_GROUPS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "Two-Person Conversations": (
+        ("two people", "two person", "pair", "between two", "conversation", "dialogue", "interview", "chat"),
+        SPEECH_TERMS,
+    ),
+    "Group Discussions & Meetings": (
+        ("group", "meeting", "panel", "roundtable", "discussion", "debate"),
+        SPEECH_TERMS,
+    ),
+    "Accents & Dialects": (
+        ("accent", "accents", "dialect", "dialects"),
+        SPEECH_TERMS,
+    ),
+    "Narration & Voiceover": (
+        ("narration", "narrator", "voiceover", "voice over", "off-screen", "monologue"),
+    ),
+    "Comedy & Performance Speech": (
+        ("comedy", "comedian", "stand up", "stand-up", "improv", "sketch"),
+        SPEECH_TERMS,
+    ),
+    "News & Professional Speech": (
+        ("news", "anchor", "press conference", "courtroom", "briefing", "presentation"),
+        SPEECH_TERMS,
+    ),
+    "Speaking Contexts & Settings": (
+        ("interview", "podcast", "lecture", "sermon", "testimony", "tour guide", "street", "speaker"),
+        SPEECH_TERMS,
+    ),
+    "Professional Service Interactions": (
+        ("doctor", "patient", "barista", "customer", "therapist", "client", "mechanic", "agent", "hairdresser"),
+        SPEECH_TERMS,
+    ),
+    "Dialogue with Background Sound Effects": (
+        SPEECH_TERMS,
+        ("alarm", "honk", "crying", "ringing", "crash", "background noise", "sound effect", "sirens"),
+    ),
+    "Emotional Monologue": (
+        ("monologue", "speech", "confession", "eulogy", "apology", "address"),
+        EMOTION_TERMS,
+    ),
+    "Joy & Excitement": (
+        ("joy", "happy", "happiness", "excited", "excitement", "celebration", "surprise", "good news", "laughter"),
+        HUMAN_REACTION_TERMS,
+    ),
+    "Sadness & Grief": (
+        ("sad", "sadness", "grief", "mourning", "heartbreak", "crying", "tears"),
+        HUMAN_REACTION_TERMS,
+    ),
+    "Anger & Frustration": (
+        ("anger", "angry", "rage", "furious", "frustration", "frustrated", "exasperated"),
+        HUMAN_REACTION_TERMS,
+    ),
+    "Fear & Surprise": (
+        ("fear", "scared", "horror", "shock", "surprise", "surprised", "startle", "startled"),
+        HUMAN_REACTION_TERMS,
+    ),
+    "Complex & Mixed Emotions": (
+        ("bittersweet", "conflicted", "mixed emotions", "nervous", "uneasy", "overwhelmed"),
+        HUMAN_REACTION_TERMS,
+    ),
+    "Disgust & Discomfort": (
+        ("disgust", "disgusted", "cringe", "cringing", "uncomfortable", "gagging", "wincing"),
+        HUMAN_REACTION_TERMS,
+    ),
+}
+
+CATEGORY_MIN_RELEVANCE_SCORE = {
+    "AV_SYNC_SOUND_EFFECTS": 4,
+    "MULTI_SPEAKER_DIALOGUE": 5,
+    "HIGH_MOTION_ACTION": 5,
+    "PERSON_EMOTING": 5,
+    CINEMATIC_EMOTION_CATEGORY: 6,
+    IMMERSIVE_SPORTS_CATEGORY: 6,
+}
+
 DESCRIPTION_STOPWORDS = {
     "a", "an", "and", "are", "around", "audio", "avoid", "be", "but", "by",
     "clear", "clean", "clip", "clips", "content", "core", "different", "driven",
@@ -93,6 +250,23 @@ DESCRIPTION_STOPWORDS = {
 }
 
 SUBCATEGORY_QUERY_ALIASES: dict[str, list[str]] = {
+    "Two-Person Conversations": ["two people talking", "conversation between two people", "natural dialogue between two people"],
+    "Group Discussions & Meetings": ["group discussion", "meeting conversation", "panel discussion"],
+    "Accents & Dialects": ["people speaking with accents", "regional accent conversation", "accented english conversation"],
+    "Narration & Voiceover": ["documentary voiceover", "off screen narration", "voice over video"],
+    "Comedy & Performance Speech": ["stand up comedy speech", "improv comedy dialogue", "comedian talking on stage"],
+    "News & Professional Speech": ["press conference speech", "news interview", "courtroom statement"],
+    "Speaking Contexts & Settings": ["street interview conversation", "podcast discussion", "lecture speech"],
+    "Professional Service Interactions": ["doctor patient conversation", "barista customer interaction", "customer service conversation"],
+    "Dialogue with Background Sound Effects": ["conversation with background noise", "dialogue with sound effects", "talking with alarms or traffic"],
+    "Emotional Monologue": ["emotional speech", "tearful confession", "apology monologue"],
+    "Joy & Excitement": ["good news reaction", "surprised happy reaction", "joyful celebration reaction"],
+    "Sadness & Grief": ["crying reaction", "heartbreak reaction", "grief expression close up"],
+    "Anger & Frustration": ["angry reaction", "frustrated outburst", "barely contained anger reaction"],
+    "Fear & Surprise": ["shock reaction", "fear reaction", "startled expression"],
+    "Complex & Mixed Emotions": ["bittersweet reaction", "conflicted emotional reaction", "nervous excitement reaction"],
+    "Disgust & Discomfort": ["disgust reaction", "wincing expression", "cringe reaction"],
+    "Racket & Individual Sports": ["badminton tennis archery rowing", "individual sports competition", "precision sports action"],
     "Joy, Love & Infatuation": ["romantic movie scene", "subtle smile close up", "cinematic affection reaction"],
     "Sadness, Crying & Grief": ["crying movie scene", "heartbreak cinematic reaction", "subtle grief acting close up"],
     "Anger, Upset & Sarcasm": ["argument movie scene", "sarcastic reaction close up", "barely contained anger acting"],
@@ -108,6 +282,43 @@ SUBCATEGORY_QUERY_ALIASES: dict[str, list[str]] = {
 }
 
 SUBCATEGORY_RELEVANCE_TERMS: dict[str, tuple[str, ...]] = {
+    "Two-Person Conversations": ("two people", "two person", "conversation", "dialogue", "talking", "interview"),
+    "Group Discussions & Meetings": ("group discussion", "meeting", "panel", "debate", "roundtable"),
+    "Accents & Dialects": ("accent", "dialect", "speaking", "conversation"),
+    "Narration & Voiceover": ("narration", "narrator", "voiceover", "voice over"),
+    "Comedy & Performance Speech": ("comedy", "comedian", "stand up", "improv", "speech"),
+    "News & Professional Speech": ("news", "press conference", "courtroom", "briefing", "presentation"),
+    "Speaking Contexts & Settings": ("interview", "podcast", "lecture", "sermon", "testimony"),
+    "Professional Service Interactions": ("doctor", "patient", "customer", "client", "conversation"),
+    "Dialogue with Background Sound Effects": ("conversation", "dialogue", "background noise", "sound effect", "alarm"),
+    "Emotional Monologue": ("monologue", "speech", "confession", "eulogy", "apology"),
+    "Joy & Excitement": ("joy", "happy", "celebration", "surprise", "laughter", "good news"),
+    "Sadness & Grief": ("crying", "grief", "sad", "tears", "mourning", "heartbreak"),
+    "Anger & Frustration": ("angry", "anger", "frustration", "rage", "upset"),
+    "Fear & Surprise": ("fear", "shock", "surprise", "startled", "horror"),
+    "Complex & Mixed Emotions": ("bittersweet", "conflicted", "mixed emotions", "nervous", "overwhelmed"),
+    "Disgust & Discomfort": ("disgust", "cringe", "wincing", "gagging", "uncomfortable"),
+    "Impacts & Collisions": ("impact", "collision", "crash", "thud", "slam"),
+    "Footsteps & Movement Sounds": ("footsteps", "walking", "running", "gravel", "pavement"),
+    "Environmental & Ambient": ("rain", "wind", "thunderstorm", "fire", "ambient"),
+    "Cooking & Kitchen Sounds": ("cooking", "kitchen", "sizzle", "chopping", "boiling"),
+    "Mechanical & Tool Sounds": ("engine", "gear", "tool", "mechanical", "typewriter"),
+    "ASMR & Ambient": ("asmr", "tapping", "scratching", "brushing", "crinkling"),
+    "Organic & Nature Sounds": ("nature", "leaves", "ice cracking", "water dripping", "buzzing"),
+    "Explicit Audio Description": ("audio layers", "sound sources", "audio description", "synchronized sound"),
+    "Martial Arts & Fighting": ("boxing", "mma", "wrestling", "sparring", "martial arts"),
+    "Extreme & Action Sports": ("skateboarding", "surfing", "bmx", "parkour", "stunt"),
+    "Vehicle Chases & Racing": ("car chase", "motorcycle", "racing", "drifting", "speed"),
+    "Sports Gameplay": ("slam dunk", "goal", "home run", "touchdown", "sports action"),
+    "Energetic Dance & Choreography": ("dance", "choreography", "breakdancing", "routine", "flash mob"),
+    "Combat Sports": ("boxing", "mma", "wrestling", "fencing", "judo"),
+    "Racing & Speed": ("auto racing", "horse racing", "cycling", "sprint", "finish line"),
+    "Water Sports": ("swimming", "diving", "water polo", "kayaking", "sailing"),
+    "Gymnastics & Acrobatics": ("gymnastics", "vault", "beam", "acrobatics", "trampoline"),
+    "Track & Field": ("track", "sprinting", "hurdles", "pole vault", "javelin"),
+    "Winter & Ice Sports": ("figure skating", "skiing", "curling", "speed skating", "ski jump"),
+    "Racket & Individual Sports": ("badminton", "tennis", "archery", "rowing", "weightlifting", "climbing"),
+    "Team & Field Sports": ("cricket", "rugby", "lacrosse", "handball", "field hockey"),
     "Joy, Love & Infatuation": ("love", "romance", "romantic", "smile", "happy", "affection", "infatuation"),
     "Sadness, Crying & Grief": ("cry", "crying", "grief", "sad", "tears", "heartbreak", "mourning"),
     "Anger, Upset & Sarcasm": ("angry", "anger", "upset", "sarcasm", "argument", "frustration", "rage"),
@@ -187,19 +398,19 @@ DISCOVERY_QUERY_FALLBACKS = {
 CATEGORY_HINTS: dict[str, dict[str, list[str]]] = {
     "AV_SYNC_SOUND_EFFECTS": {
         "positive": ["no music", "real sound", "natural audio", "foley", "ambient"],
-        "negative": ["-music", "-remix", "-song", "-cover", "-lyrics"],
+        "negative": ["-music", "-remix", "-song", "-cover", "-lyrics", "-royalty free", "-free download"],
     },
     "MULTI_SPEAKER_DIALOGUE": {
         "positive": ["real conversation", "natural dialogue", "interview", "podcast"],
-        "negative": ["-music", "-song", "-asmr", "-roleplay", "-scripted"],
+        "negative": ["-music", "-song", "-asmr", "-roleplay", "-scripted", "-gaming", "-walkthrough", "-playthrough", "-dub"],
     },
     "HIGH_MOTION_ACTION": {
         "positive": ["raw footage", "no commentary", "practice", "training", "amateur", "full body"],
-        "negative": ["-commentary", "-reaction", "-music", "-official", "-broadcast", "-highlights"],
+        "negative": ["-commentary", "-reaction", "-music", "-official", "-broadcast", "-highlights", "-gaming", "-walkthrough", "-podcast"],
     },
     "PERSON_EMOTING": {
         "positive": ["real reaction", "genuine emotion", "candid", "vlog"],
-        "negative": ["-music", "-song", "-acting", "-scene", "-movie"],
+        "negative": ["-music", "-song", "-acting", "-scene", "-movie", "-stock footage", "-royalty free", "-greenscreen"],
     },
     CINEMATIC_EMOTION_CATEGORY: {
         "positive": ["hollywood movie scene", "cinematic acting", "subtle emotional transition", "close up reaction"],
@@ -246,6 +457,36 @@ def _contains_term(blob: str, term: str) -> bool:
     return re.search(pattern, blob, re.IGNORECASE) is not None
 
 
+def _clean_label_phrase(text: str) -> str:
+    text = text.replace("&", " and ")
+    text = re.sub(r"[-/]+", " ", text)
+    text = re.sub(r"[^A-Za-z0-9\s']", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _keyword_terms(text: str, *, limit: int = 10) -> list[str]:
+    return [
+        term
+        for term in _keyword_excerpt(text, limit=limit).split()
+        if term and term not in GENERIC_LABEL_STOPWORDS
+    ]
+
+
+def _score_term_hits(title_blob: str, aux_blob: str, terms: Iterable[str]) -> int:
+    score = 0
+    seen: set[str] = set()
+    for term in terms:
+        normalized = term.strip().lower()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        if _contains_term(title_blob, normalized):
+            score += 3
+        elif _contains_term(aux_blob, normalized):
+            score += 1
+    return score
+
+
 def _hints_for(category: str, subcategory: str) -> Hints:
     """Return positive + negative search hints for the given (sub)category."""
     base = CATEGORY_HINTS.get(category, {})
@@ -253,7 +494,6 @@ def _hints_for(category: str, subcategory: str) -> Hints:
     negative = list(base.get("negative", []))
 
     if subcategory in SPORTS_SUBCATEGORIES:
-        # Sports footage we want is RAW: no commentary, no broadcast overlay.
         positive += ["raw footage", "no commentary", "ambient sound only"]
         negative += ["-commentary", "-highlights", "-broadcast", "-official", "-music"]
     if category == CINEMATIC_EMOTION_CATEGORY:
@@ -263,10 +503,16 @@ def _hints_for(category: str, subcategory: str) -> Hints:
         positive += ["clean stadium audio", "broadcast replay", "wow moment"]
         positive += SUBCATEGORY_QUERY_ALIASES.get(subcategory, [])[:2]
         negative += ["-commentary compilation", "-highlight reel", "-phone footage"]
-    # de-duplicate while preserving order
+
+    universal = list(UNIVERSAL_NEGATIVES)
+    if category == "PERSON_EMOTING":
+        universal = [t for t in universal if t not in {"-reaction", "-reaction"}]
+    if category in {"HIGH_MOTION_ACTION", "MULTI_SPEAKER_DIALOGUE"}:
+        universal = [t for t in universal if t not in {"-reaction"}]
+
     return Hints(
         positive=list(dict.fromkeys(positive)),
-        negative=list(dict.fromkeys(negative + UNIVERSAL_NEGATIVES)),
+        negative=list(dict.fromkeys(negative + universal)),
     )
 
 
@@ -287,6 +533,39 @@ def risk_term_allowlist(category: str = "", subcategory: str = "", description: 
     return allowed
 
 
+def score_text_relevance(
+    category: str,
+    subcategory: str,
+    requirement: str,
+    title: str,
+    channel: str = "",
+    description: str = "",
+) -> int:
+    title_blob = (title or "").lower()
+    aux_blob = " ".join(filter(None, [channel or "", description or ""])).lower()
+
+    terms: list[str] = []
+    terms.extend(SUBCATEGORY_RELEVANCE_TERMS.get(subcategory, ()))
+    terms.extend(_keyword_terms(subcategory, limit=6))
+    terms.extend(_keyword_terms(requirement, limit=10))
+
+    if category == "AV_SYNC_SOUND_EFFECTS":
+        terms.extend(SOUND_CONTEXT_TERMS)
+    elif category == "MULTI_SPEAKER_DIALOGUE":
+        terms.extend(SPEECH_TERMS)
+    elif category == "HIGH_MOTION_ACTION":
+        terms.extend(ACTION_CONTEXT_TERMS)
+    elif category == "PERSON_EMOTING":
+        terms.extend(EMOTION_TERMS)
+    elif category == CINEMATIC_EMOTION_CATEGORY:
+        terms.extend(CINEMATIC_CONTEXT_TERMS)
+        terms.extend(CINEMATIC_EMOTION_TERMS)
+    elif category == IMMERSIVE_SPORTS_CATEGORY:
+        terms.extend(SPORTS_CONTEXT_TERMS)
+
+    return _score_term_hits(title_blob, aux_blob, terms)
+
+
 def is_text_relevant(
     category: str,
     subcategory: str,
@@ -294,17 +573,25 @@ def is_text_relevant(
     title: str,
     channel: str = "",
     description: str = "",
+    *,
+    strict: bool = False,
 ) -> tuple[bool, str]:
-    """Cheap category-fit check after the risk filter.
+    """Category-fit check after the risk filter.
 
-    The default pipeline already strips out obvious bad formats. This extra
-    pass is only strict for categories that need clearer intent separation.
+    When ``strict=False`` (default, used for flat search results that have no
+    description), required-group matching is applied to the title only and the
+    minimum relevance score is halved.  ``strict=True`` is used post-metadata-
+    enrichment when we have the full description + tags available.
     """
-    blob = " ".join(filter(None, [title or "", channel or "", description or "", requirement or ""])).lower()
+    title_blob = (title or "").lower()
+    aux_blob = " ".join(filter(None, [channel or "", description or ""])).lower()
+    full_blob = f"{title_blob} {aux_blob}".strip()
+    if not full_blob:
+        return False, "missing candidate text"
 
     if category == CINEMATIC_EMOTION_CATEGORY:
         blocked = CINEMATIC_BLOCKED_TERMS
-        required_groups = (
+        required_groups: tuple = (
             CINEMATIC_CONTEXT_TERMS,
             tuple(dict.fromkeys(CINEMATIC_EMOTION_TERMS + SUBCATEGORY_RELEVANCE_TERMS.get(subcategory, ()))),
         )
@@ -313,16 +600,48 @@ def is_text_relevant(
         required_groups = (
             tuple(dict.fromkeys(SPORTS_CONTEXT_TERMS + SUBCATEGORY_RELEVANCE_TERMS.get(subcategory, ()))),
         )
+    elif subcategory in SUBCATEGORY_REQUIRED_GROUPS:
+        blocked = CATEGORY_BLOCKED_TERMS.get(category, ())
+        required_groups = SUBCATEGORY_REQUIRED_GROUPS[subcategory]
+    elif category == "AV_SYNC_SOUND_EFFECTS":
+        blocked = CATEGORY_BLOCKED_TERMS.get(category, ())
+        required_groups = (SOUND_CONTEXT_TERMS,)
+    elif category == "MULTI_SPEAKER_DIALOGUE":
+        blocked = CATEGORY_BLOCKED_TERMS.get(category, ())
+        required_groups = (SPEECH_TERMS,)
+    elif category == "HIGH_MOTION_ACTION":
+        blocked = CATEGORY_BLOCKED_TERMS.get(category, ())
+        required_groups = (ACTION_CONTEXT_TERMS,)
+    elif category == "PERSON_EMOTING":
+        blocked = CATEGORY_BLOCKED_TERMS.get(category, ())
+        required_groups = (EMOTION_TERMS, HUMAN_REACTION_TERMS)
     else:
-        return True, ""
+        blocked = ()
+        required_groups = ()
 
     for blocked_term in blocked:
-        if _contains_term(blob, blocked_term):
+        if _contains_term(full_blob, blocked_term):
             return False, blocked_term
 
-    for group in required_groups:
-        if not any(_contains_term(blob, term) for term in group):
+    if strict:
+        for group in required_groups:
+            if not any(_contains_term(full_blob, term) for term in group):
+                return False, "missing category-specific cues"
+    else:
+        any_group_matched = False
+        for group in required_groups:
+            if any(_contains_term(title_blob, term) or _contains_term(aux_blob, term) for term in group):
+                any_group_matched = True
+                break
+        if required_groups and not any_group_matched:
             return False, "missing category-specific cues"
+
+    min_score = CATEGORY_MIN_RELEVANCE_SCORE.get(category, 3)
+    if not strict:
+        min_score = max(1, min_score // 2)
+    score = score_text_relevance(category, subcategory, requirement, title, channel, description)
+    if score < min_score:
+        return False, f"low relevance score ({score})"
     return True, ""
 
 
@@ -331,104 +650,103 @@ def is_text_relevant(
 # ---------------------------------------------------------------------------
 def query_variants(category: str, subcategory: str, description: str,
                    *, limit: int = 4) -> list[str]:
-    """Build a small set of focused search queries for a (cat, sub) pair.
+    """Build clean, short YouTube search queries for the given (cat, sub) pair.
 
-    The queries combine the subcategory, a short description excerpt, one
-    positive hint per variant, and a fixed tail of negatives so the user gets
-    fewer compilations / promos / shorts in their candidate list.
+    IMPORTANT: YouTube search (via yt-dlp ytsearch) does NOT honour the
+    `-term` negative operator — embedding negatives produces zero results.
+    Negative filtering is handled in the post-search pipeline via
+    `query_negative_terms()` + `is_text_risky()`.  This function therefore
+    returns ONLY positive query strings, each 4-8 words long.
     """
-    sub_clean = subcategory.replace("&", "and").strip()
-    short_desc = _keyword_excerpt(description, limit=6).replace("—", " ").replace("–", " ").replace(",", "")
-
-    hints = _hints_for(category, subcategory)
+    sub_clean = _clean_label_phrase(subcategory)
+    short_desc = _keyword_excerpt(description, limit=5).replace("—", " ").replace("–", " ").replace(",", "")
+    desc_only = _clean_label_phrase(short_desc)
     allow_animated = requires_animation(description, subcategory)
-    allowed_risk_terms = risk_term_allowlist(category, subcategory, description)
-    negative_terms = list(hints.negative)
-    if allow_animated:
-        negative_terms = [term for term in negative_terms if term not in {
-            "-animation", "-animated", "-anime", "-cartoon", "-cgi",
-        }]
-    if {"movie", "film", "scene"} & allowed_risk_terms:
-        negative_terms = [term for term in negative_terms if term not in {"-scene", "-movie", "-film"}]
-    if {"broadcast", "official"} & allowed_risk_terms:
-        negative_terms = [term for term in negative_terms if term not in {"-broadcast", "-official"}]
-    negatives_tail = " ".join(negative_terms)
 
     seeds: list[str] = []
+
+    alias_subjects = [_clean_label_phrase(a) for a in SUBCATEGORY_QUERY_ALIASES.get(subcategory, []) if a]
+    for alias in alias_subjects[:3]:
+        seeds.append(f"{alias} 1080p")
+
     if allow_animated:
-        seeds.append(f"{sub_clean} animation cartoon 1080p")
-        seeds.append(f"animated {short_desc} 1080p")
+        seeds.append(f"{sub_clean} animated cartoon 1080p")
+        seeds.append(f"animated {desc_only or sub_clean} 1080p")
     elif category == CINEMATIC_EMOTION_CATEGORY:
-        seeds.append(f"{sub_clean} hollywood movie scene 1080p")
+        seeds.append(f"{sub_clean} movie scene 1080p")
         seeds.append(f"{sub_clean} cinematic acting close up 1080p")
-        seeds.append(f"{sub_clean} subtle emotional transition 1080p")
+        if desc_only:
+            seeds.append(f"{desc_only} cinematic close up 1080p")
     elif category == IMMERSIVE_SPORTS_CATEGORY:
-        seeds.append(f"{sub_clean} professional sports broadcast 1080p")
-        seeds.append(f"{sub_clean} immersive sports replay 1080p")
-        seeds.append(f"{sub_clean} natural sports audio 1080p")
+        seeds.append(f"{sub_clean} sports broadcast replay 1080p")
+        seeds.append(f"{sub_clean} slow motion sports 1080p")
+        if desc_only:
+            seeds.append(f"{desc_only} professional sports 1080p")
     elif subcategory in SPORTS_SUBCATEGORIES:
+        if desc_only:
+            seeds.append(f"{desc_only} raw footage 1080p")
+            seeds.append(f"{desc_only} slow motion 1080p")
         seeds.append(f"{sub_clean} raw footage 1080p")
-        seeds.append(f"{sub_clean} pure gameplay 1080p")
-        seeds.append(f"{sub_clean} stadium atmosphere 1080p")
+        seeds.append(f"{sub_clean} training footage 1080p")
+    elif category == "PERSON_EMOTING":
+        if desc_only:
+            seeds.append(f"{desc_only} reaction genuine 1080p")
+        seeds.append(f"{sub_clean} genuine reaction 1080p")
+        seeds.append(f"{sub_clean} real person emotion 1080p")
+    elif category == "MULTI_SPEAKER_DIALOGUE":
+        if desc_only:
+            seeds.append(f"{desc_only} natural conversation 1080p")
+        seeds.append(f"{sub_clean} candid conversation 1080p")
+        seeds.append(f"{sub_clean} people talking 1080p")
+    elif category == "AV_SYNC_SOUND_EFFECTS":
+        if desc_only:
+            seeds.append(f"{desc_only} sound video 1080p")
+        seeds.append(f"{sub_clean} real sound footage 1080p")
+        seeds.append(f"{sub_clean} audio sync video 1080p")
     else:
-        seeds.append(f"{sub_clean} {short_desc} 1080p".strip())
+        if desc_only:
+            seeds.append(f"{desc_only} 1080p")
         seeds.append(f"{sub_clean} real footage 1080p")
+        seeds.append(f"{sub_clean} candid video 1080p")
 
-    # Append one variant per positive hint so each query has a distinct angle.
-    for hint in hints.positive:
+    hints = _hints_for(category, subcategory)
+    for hint in hints.positive[:2]:
         seeds.append(f"{sub_clean} {hint} 1080p")
-
-    desc_excerpt = _keyword_excerpt(description, limit=10).replace("—", " ").replace("–", " ").replace(",", "")
-    if desc_excerpt:
-        seeds.append(f"{sub_clean} {desc_excerpt} raw footage 1080p".strip())
-        seeds.append(f"{desc_excerpt} authentic audio 1080p".strip())
 
     for suffix in DISCOVERY_QUERY_FALLBACKS.get(category, []):
         seeds.append(f"{sub_clean} {suffix}".strip())
 
-    if allow_animated:
-        seeds.extend([
-            f"{sub_clean} anime scene 1080p",
-            f"{sub_clean} CGI cinematic 1080p",
-        ])
-    elif category == CINEMATIC_EMOTION_CATEGORY:
-        seeds.extend([
-            f"{sub_clean} emotional acting scene 1080p",
-            f"{sub_clean} realistic movie reaction 1080p",
-            f"{sub_clean} close up character moment 1080p",
-        ])
-    elif category == IMMERSIVE_SPORTS_CATEGORY:
-        seeds.extend([
-            f"{sub_clean} slow motion sports replay 1080p",
-            f"{sub_clean} broadcast wow moment 1080p",
-            f"{sub_clean} ambient stadium audio 1080p",
-        ])
-    elif subcategory in SPORTS_SUBCATEGORIES:
-        seeds.extend([
-            f"{sub_clean} training footage 1080p",
-            f"{sub_clean} slow motion raw 1080p",
-            f"{sub_clean} full sequence 1080p",
-        ])
-    else:
-        seeds.extend([
-            f"{sub_clean} candid footage 1080p",
-            f"{sub_clean} unedited clip 1080p",
-            f"{sub_clean} full scene 1080p",
-        ])
-
-    # De-duplicate while preserving order, attach negatives tail, then cap.
     seen: set[str] = set()
     out: list[str] = []
     for q in seeds:
         q = re.sub(r"\s+", " ", q).strip()
-        full = f"{q} {negatives_tail}".strip()
-        if full in seen:
+        if not q or q in seen:
             continue
-        seen.add(full)
-        out.append(full)
+        seen.add(q)
+        out.append(q)
         if len(out) >= limit:
             break
     return out
+
+
+def query_negative_terms(category: str, subcategory: str, description: str) -> list[str]:
+    """Return the list of negative search hint strings for post-search filtering.
+
+    These are intentionally NOT embedded in the YouTube query string (see
+    `query_variants`) but are used by the cron pipeline to reject titles /
+    channels that contain obvious spam signals.
+    """
+    hints = _hints_for(category, subcategory)
+    allow_animated = requires_animation(description, subcategory)
+    allowed_risk_terms = risk_term_allowlist(category, subcategory, description)
+    terms = list(hints.negative)
+    if allow_animated:
+        terms = [t for t in terms if t not in {"-animation", "-animated", "-anime", "-cartoon", "-cgi"}]
+    if {"movie", "film", "scene"} & allowed_risk_terms:
+        terms = [t for t in terms if t not in {"-scene", "-movie", "-film"}]
+    if {"broadcast", "official"} & allowed_risk_terms:
+        terms = [t for t in terms if t not in {"-broadcast", "-official"}]
+    return [t.lstrip("-") for t in terms if t.startswith("-")]
 
 
 # ---------------------------------------------------------------------------
@@ -437,24 +755,33 @@ def query_variants(category: str, subcategory: str, description: str,
 # These are matched against title + channel + description (lower-cased).
 # We use word-boundary regex so partial hits inside other words don't fire.
 _RISK_TERMS = [
-    # short / promo formats
-    r"\bshort(s)?\b", r"\btrailer\b", r"\bteaser\b", r"\bpromo\b",
-    # camera-rig POV that we usually don't want unless explicitly desired
-    r"\bpov\b", r"\bgopro\b", r"\bonboard\b", r"\bdashcam\b",
-    # broadcast / official productions
-    r"\bbroadcast\b", r"\blive\b", r"\bhighlights\b", r"\bofficial\b",
-    # compilations
-    r"\bmontage\b", r"\bcompilation\b", r"\btop\s*\d+\b", r"\bbest\s*of\b",
-    # tutorials
-    r"\btutorial\b", r"\bhow to\b", r"\blesson\b", r"\bmirrored\b",
-    # music / performance
-    r"\bmusic video\b", r"\bdance cover\b", r"\bfull performance\b", r"\blyrics?\b",
-    # scripted / cinematic
-    r"\bscene\b", r"\bmovie\b", r"\bfilm\b",
-    # reaction content
-    r"\breaction\b", r"\breview\b",
-    # animated footage (disabled unless explicitly requested)
-    r"\banimation\b", r"\banimated\b", r"\banime\b", r"\bcartoon\b", r"\bcgi\b",
+    r"\bshorts?\b",
+    r"\btrailer\b",
+    r"\bteaser\b",
+    r"\bpromo\b",
+    r"\bgopro\b",
+    r"\bonboard\b",
+    r"\bdashcam\b",
+    r"\bmontage\b",
+    r"\bcompilation\b",
+    r"\btop\s*\d+\b",
+    r"\bbest\s*of\b",
+    r"\btutorial\b",
+    r"\bhow[\s-]to\b",
+    r"\blesson\b",
+    r"\bmirrored\b",
+    r"\bwalkthrough\b",
+    r"\bplaythrough\b",
+    r"\blivestream\b",
+    r"\bmusic\s+video\b",
+    r"\bdance\s+cover\b",
+    r"\bfull\s+performance\b",
+    r"\blyrics?\b",
+    r"\banimation\b",
+    r"\banimated\b",
+    r"\banime\b",
+    r"\bcartoon\b",
+    r"\bcgi\b",
 ]
 _RISK_RE = re.compile("|".join(_RISK_TERMS), re.IGNORECASE)
 
@@ -533,6 +860,23 @@ def _has_audio(meta: dict) -> bool:
     return False
 
 
+def normalize_media_metadata(meta: dict) -> dict:
+    """Fill missing top-level media fields from the best matching format."""
+    normalized = dict(meta or {})
+    best = pick_best_format(normalized.get("formats") or [])
+    if not best:
+        return normalized
+
+    for field in ("width", "height", "fps", "asr", "acodec", "audio_channels", "thumbnail"):
+        if not normalized.get(field) and best.get(field):
+            normalized[field] = best.get(field)
+
+    if not normalized.get("webpage_url") and normalized.get("original_url"):
+        normalized["webpage_url"] = normalized["original_url"]
+
+    return normalized
+
+
 def assess_video(meta: dict) -> tuple[bool, str]:
     """Validate a yt-dlp metadata dict against our hard technical rules.
 
@@ -540,6 +884,7 @@ def assess_video(meta: dict) -> tuple[bool, str]:
     """
     if not meta:
         return False, "empty metadata"
+    meta = normalize_media_metadata(meta)
 
     if meta.get("is_live") or meta.get("was_live"):
         return False, "live stream"
@@ -568,7 +913,7 @@ def assess_video(meta: dict) -> tuple[bool, str]:
         return False, "no audio track detected"
 
     asr = int(meta.get("asr") or 0)
-    if asr not in ALLOWED_ASR:
+    if asr != 0 and asr not in ALLOWED_ASR:
         return False, f"audio sample rate {asr} not in {sorted(ALLOWED_ASR)}"
 
     return True, ""

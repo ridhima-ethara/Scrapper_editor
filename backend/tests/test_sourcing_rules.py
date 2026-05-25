@@ -2,9 +2,11 @@ from sourcing import (
     assess_video,
     is_text_relevant,
     is_text_risky,
+    normalize_media_metadata,
     query_variants,
     requires_animation,
     risk_term_allowlist,
+    score_text_relevance,
 )
 
 
@@ -44,6 +46,18 @@ def test_query_variants_expand_for_large_discovery_batches():
     assert len(queries) >= 6
     assert len(set(queries)) == len(queries)
     assert all("1080p" in query for query in queries)
+    assert any("good news reaction" in query or "joyful celebration reaction" in query for query in queries)
+
+
+def test_query_variants_prioritize_natural_description_phrases():
+    queries = query_variants(
+        "MULTI_SPEAKER_DIALOGUE",
+        "Two-Person Conversations",
+        "Two people talking with distinct voices, accents, or speech patterns and natural dialogue",
+        limit=4,
+    )
+    assert queries
+    assert any("two people talking" in query for query in queries)
 
 
 def test_cinematic_emotion_queries_allow_movie_language():
@@ -99,6 +113,32 @@ def test_category_relevance_rejects_cross_category_results():
     assert reason
 
 
+def test_two_person_conversation_rejects_gameplay_results():
+    relevant, reason = is_text_relevant(
+        "MULTI_SPEAKER_DIALOGUE",
+        "Two-Person Conversations",
+        "Two people talking with distinct voices and natural dialogue",
+        "Dragon Age: Origins Walkthrough - Camp Conversations",
+        "No Name Yet",
+        "gameplay with no commentary",
+    )
+    assert relevant is False
+    assert reason
+
+
+def test_person_emoting_rejects_stock_style_results():
+    relevant, reason = is_text_relevant(
+        "PERSON_EMOTING",
+        "Joy & Excitement",
+        "Laughter celebration surprise gifts and good news reactions",
+        "Happiness FREE 4K STOCK VIDEO",
+        "Stock Footage Hub",
+        "royalty free clip",
+    )
+    assert relevant is False
+    assert reason in {"stock footage", "low relevance score (3)", "missing category-specific cues"}
+
+
 def test_category_relevance_accepts_matching_movie_scene():
     relevant, reason = is_text_relevant(
         "CINEMATIC_EMOTION_CLIPS",
@@ -112,6 +152,26 @@ def test_category_relevance_accepts_matching_movie_scene():
     assert reason == ""
 
 
+def test_two_person_conversation_scores_real_dialogue_above_generic_accent_clip():
+    strong = score_text_relevance(
+        "MULTI_SPEAKER_DIALOGUE",
+        "Two-Person Conversations",
+        "Two people talking with distinct voices and natural dialogue",
+        "Conversation between two people in a cafe",
+        "Street Stories",
+        "natural dialogue and talking",
+    )
+    weak = score_text_relevance(
+        "MULTI_SPEAKER_DIALOGUE",
+        "Two-Person Conversations",
+        "Two people talking with distinct voices and natural dialogue",
+        "FRENCH PEOPLE SPEAKING ENGLISH : OUR ACCENT",
+        "Clara OnTheRoad",
+        "",
+    )
+    assert strong > weak
+
+
 def test_assess_video_accepts_1080p_audio_video():
     passed, reason = assess_video({
         "webpage_url": "https://www.youtube.com/watch?v=abc123",
@@ -123,6 +183,25 @@ def test_assess_video_accepts_1080p_audio_video():
         "acodec": "aac",
         "audio_channels": 2,
     })
+    assert passed is True
+    assert reason == ""
+
+
+def test_assess_video_uses_best_matching_format_when_top_level_fields_are_missing():
+    meta = normalize_media_metadata({
+        "webpage_url": "https://www.youtube.com/watch?v=abc123",
+        "duration": 45,
+        "width": 0,
+        "height": 0,
+        "fps": 0,
+        "asr": 0,
+        "acodec": "none",
+        "audio_channels": 0,
+        "formats": [
+            {"width": 1920, "height": 1080, "fps": 30, "asr": 48000, "acodec": "aac", "audio_channels": 2},
+        ],
+    })
+    passed, reason = assess_video(meta)
     assert passed is True
     assert reason == ""
 

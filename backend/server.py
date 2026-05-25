@@ -54,9 +54,12 @@ from sourcing import (
     assess_video,
     is_text_relevant,
     is_text_risky,
+    normalize_media_metadata,
     query_variants,
+    query_negative_terms,
     requires_animation,
     risk_term_allowlist,
+    score_text_relevance,
 )
 from secure_store import encrypt_json, encrypt_text, decrypt_json, decrypt_text
 
@@ -307,6 +310,40 @@ async def _build_candidate_document(
     meta = await fetch_video_metadata(video["video_id"])
     if not meta:
         return None
+    meta = normalize_media_metadata(meta)
+
+    meta_description = " ".join(
+        filter(
+            None,
+            [
+                meta.get("description", "") or "",
+                " ".join(meta.get("tags") or []),
+                " ".join(meta.get("categories") or []),
+            ],
+        )
+    )
+
+    risky, _term = is_text_risky(
+        meta.get("title") or video.get("title", ""),
+        meta.get("channel") or meta.get("uploader") or video.get("channel_name", ""),
+        meta_description,
+        allow_animated=requires_animation(description, subcategory),
+        allowed_terms=risk_term_allowlist(category, subcategory, description),
+    )
+    if risky:
+        return None
+
+    relevant, _reason = is_text_relevant(
+        category,
+        subcategory,
+        description,
+        meta.get("title") or video.get("title", ""),
+        meta.get("channel") or meta.get("uploader") or video.get("channel_name", ""),
+        meta_description,
+        strict=True,
+    )
+    if not relevant:
+        return None
 
     passed, _reason = assess_video(meta)
     if not passed:
@@ -358,8 +395,9 @@ async def _run_discovery_pipeline(
             per_query=per_query,
         )
 
-    raw_candidates: list[tuple[dict, str]] = []
+    raw_candidates: list[tuple[dict, str, int]] = []
     seen_ids: set[str] = set()
+    neg_terms = query_negative_terms(category, subcategory, description)
 
     for query in queries:
         search_timeout = 45 if per_query <= 50 else 90
@@ -371,6 +409,11 @@ async def _run_discovery_pipeline(
             seen_ids.add(video_id)
 
             if await db.candidate_videos.find_one({"video_id": video_id}, {"_id": 1}):
+                continue
+
+            title_lower = (video.get("title") or "").lower()
+            chan_lower = (video.get("channel_name") or "").lower()
+            if any(t in title_lower or t in chan_lower for t in neg_terms):
                 continue
 
             risky, _term = is_text_risky(
@@ -390,14 +433,25 @@ async def _run_discovery_pipeline(
                 video.get("title", ""),
                 video.get("channel_name", ""),
                 video.get("description", ""),
+                strict=False,
             )
             if not relevant:
                 continue
 
-            raw_candidates.append((video, query))
+            relevance_score = score_text_relevance(
+                category,
+                subcategory,
+                description,
+                video.get("title", ""),
+                video.get("channel_name", ""),
+                video.get("description", ""),
+            )
+            raw_candidates.append((video, query, relevance_score))
 
         if job_id:
             await _update_discovery_job(job_id, raw_candidates=len(raw_candidates))
+
+    raw_candidates.sort(key=lambda item: item[2], reverse=True)
 
     discovered = 0
     processed = 0
@@ -413,7 +467,7 @@ async def _run_discovery_pipeline(
                     subcategory=subcategory,
                     description=description,
                 )
-                for video, query in batch
+                for video, query, _score in batch
             ],
             return_exceptions=True,
         )
@@ -889,6 +943,14 @@ def generate_search_queries(category: str, subcategory: str, description: str) -
     return query_variants(category, subcategory, description, limit=4)
 
 
+def _yt_env() -> dict:
+    import os as _os
+    _home = _os.path.expanduser("~")
+    env = _os.environ.copy()
+    env["PATH"] = f"/root/.deno/bin:{_home}/.deno/bin:{env.get('PATH', '')}"
+    return env
+
+
 async def run_yt_search(query: str, max_results: int = 5, timeout_seconds: int = 45) -> list:
     from drive_utils import resolve_bin
     ytdlp = resolve_bin("yt-dlp")
@@ -909,7 +971,8 @@ async def run_yt_search(query: str, max_results: int = 5, timeout_seconds: int =
         cmd.extend(["--cookies", cookies])
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=_yt_env(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
         results = []
@@ -977,7 +1040,8 @@ async def fetch_video_metadata(video_id: str) -> dict | None:
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=_yt_env(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
         payload = stdout.decode().strip()
