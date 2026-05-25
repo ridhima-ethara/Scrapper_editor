@@ -10,7 +10,7 @@ import time
 BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', '').rstrip('/')
 
 class TestCategoriesAPI:
-    """Test categories endpoint - should return 38 pre-seeded categories"""
+    """Test categories endpoint returns the seeded category catalogue"""
     
     @pytest.fixture
     def admin_session(self):
@@ -30,7 +30,7 @@ class TestCategoriesAPI:
         data = response.json()
         
         assert isinstance(data, list), "Categories should return a list"
-        assert len(data) >= 38, f"Expected at least 38 categories, got {len(data)}"
+        assert len(data) >= 50, f"Expected at least 50 categories, got {len(data)}"
         print(f"✓ Categories endpoint returns {len(data)} categories")
     
     def test_categories_structure(self, admin_session):
@@ -58,12 +58,14 @@ class TestCategoriesAPI:
             "AV_SYNC_SOUND_EFFECTS",
             "MULTI_SPEAKER_DIALOGUE",
             "HIGH_MOTION_ACTION",
-            "PERSON_EMOTING"
+            "PERSON_EMOTING",
+            "CINEMATIC_EMOTION_CLIPS",
+            "IMMERSIVE_SPORTS_CLIPS",
         ]
         
         for expected in expected_categories:
             assert expected in category_names, f"Missing expected category: {expected}"
-        print(f"✓ All 4 main categories present: {expected_categories}")
+        print(f"✓ All expected main categories present: {expected_categories}")
     
     def test_categories_subcategories_count(self, admin_session):
         """Test subcategories are properly distributed"""
@@ -75,15 +77,17 @@ class TestCategoriesAPI:
         from collections import Counter
         cat_counts = Counter(c["category"] for c in data)
         
-        # Verify we have the expected total (38 categories from CSV)
+        # Verify we have the expected seeded total
         total = sum(cat_counts.values())
-        assert total == 38, f"Expected 38 total categories, got {total}"
-        
+        assert total == 50, f"Expected 50 total categories, got {total}"
+
         # Verify each main category has subcategories
         assert cat_counts.get("AV_SYNC_SOUND_EFFECTS", 0) == 8, f"AV_SYNC_SOUND_EFFECTS should have 8 subcategories"
         assert cat_counts.get("MULTI_SPEAKER_DIALOGUE", 0) == 11, f"MULTI_SPEAKER_DIALOGUE should have 11 subcategories"
         assert cat_counts.get("HIGH_MOTION_ACTION", 0) == 13, f"HIGH_MOTION_ACTION should have 13 subcategories"
         assert cat_counts.get("PERSON_EMOTING", 0) == 6, f"PERSON_EMOTING should have 6 subcategories"
+        assert cat_counts.get("CINEMATIC_EMOTION_CLIPS", 0) == 6, f"CINEMATIC_EMOTION_CLIPS should have 6 subcategories"
+        assert cat_counts.get("IMMERSIVE_SPORTS_CLIPS", 0) == 6, f"IMMERSIVE_SPORTS_CLIPS should have 6 subcategories"
         
         print(f"✓ Subcategory counts correct: {dict(cat_counts)}")
 

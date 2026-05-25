@@ -94,7 +94,7 @@ export default function SettingsPage() {
           </div>
           <div className="flex items-center gap-2">
             {driveStatus?.drive_configured ? (
-              <><CheckCircle size={16} className="text-emerald-400" weight="fill" /><span className="text-sm text-emerald-300">Service account configured — Shared Drive "T2AV Video links"</span></>
+              <><CheckCircle size={16} className="text-emerald-400" weight="fill" /><span className="text-sm text-emerald-300">Service account configured — Drive target "{driveStatus?.target_name || "T2AV Video links"}"</span></>
             ) : (
               <><XCircle size={16} className="text-red-400" weight="fill" /><span className="text-sm text-red-300">Not configured</span></>
             )}
@@ -260,7 +260,7 @@ export default function SettingsPage() {
             <p><span className="text-white font-semibold">Audio:</span> Original YouTube audio preserved</p>
             <p><span className="text-white font-semibold">Download strategy:</span> {cs?.status === "healthy" ? "Cookies (primary) → Chrome impersonation (fallback)" : "Chrome impersonation only"}</p>
             <p><span className="text-white font-semibold">Trim tool:</span> FFmpeg (re-encode to MP4)</p>
-            <p><span className="text-white font-semibold">Drive upload:</span> T2AV Video links (Shared Drive)</p>
+            <p><span className="text-white font-semibold">Drive upload:</span> {driveStatus?.target_name || "T2AV Video links"} ({driveStatus?.target_kind === "shared_drive" ? "Shared Drive" : "shared folder or Shared Drive"})</p>
           </div>
         </div>
       </div>

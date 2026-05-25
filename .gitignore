@@ -81,6 +81,7 @@ memory/test_credentials.md
 # Frontend/local dev caches
 android-sdk/frontend/node_modules/.cache/default-development/0.pack
 frontend/node_modules/.cache/default-development/0.pack
+frontend/build/
 
 # Runtime media and generated artifacts
 .playwright-mcp/
@@ -99,3 +100,5 @@ dashboard-screenshot.png
 credentials.json
 *.key
 .credentials
+service_account.json
+service-account.json

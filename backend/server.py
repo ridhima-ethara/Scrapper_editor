@@ -9,7 +9,7 @@ _home = _os.path.expanduser("~")
 _os.environ["PATH"] = f"/root/.deno/bin:{_home}/.deno/bin:{_os.environ.get('PATH', '')}"
 
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, UploadFile, File, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from starlette.middleware.cors import CORSMiddleware
 import os
 import logging
@@ -43,12 +43,21 @@ from drive_utils import (
     upload_metadata_json,
     check_cookies_health,
     COOKIES_PATH,
+    DRIVE_TARGET_NAME,
     probe_audio_sample_rate,
+    resolve_drive_target,
     get_cookies_path,
     validate_cookies_content,
 )
 from grammar import check_text as grammar_check_text, summarize as grammar_summarize, close_client as grammar_close_client
-from sourcing import assess_video, is_text_risky, query_variants, requires_animation
+from sourcing import (
+    assess_video,
+    is_text_relevant,
+    is_text_risky,
+    query_variants,
+    requires_animation,
+    risk_term_allowlist,
+)
 from secure_store import encrypt_json, encrypt_text, decrypt_json, decrypt_text
 
 # PostgreSQL-backed document storage
@@ -93,6 +102,74 @@ def _cors_origins_from_env() -> list[str]:
 
 
 LOCAL_CORS_ORIGIN_REGEX = r"https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _cookie_settings() -> dict:
+    same_site = (os.environ.get("COOKIE_SAMESITE") or "lax").strip().lower()
+    if same_site not in {"lax", "strict", "none"}:
+        same_site = "lax"
+    secure = _env_flag("COOKIE_SECURE", default=(same_site == "none"))
+    domain = (os.environ.get("COOKIE_DOMAIN") or "").strip() or None
+    return {
+        "httponly": True,
+        "secure": secure,
+        "samesite": same_site,
+        "path": "/",
+        "domain": domain,
+    }
+
+
+def _set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+    cookie_settings = _cookie_settings()
+    response.set_cookie("access_token", access_token, max_age=86400, **cookie_settings)
+    response.set_cookie("refresh_token", refresh_token, max_age=604800, **cookie_settings)
+
+
+def _set_access_cookie(response: Response, access_token: str) -> None:
+    cookie_settings = _cookie_settings()
+    response.set_cookie("access_token", access_token, max_age=86400, **cookie_settings)
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    cookie_settings = _cookie_settings()
+    response.delete_cookie("access_token", path=cookie_settings["path"], domain=cookie_settings["domain"])
+    response.delete_cookie("refresh_token", path=cookie_settings["path"], domain=cookie_settings["domain"])
+
+
+def _resolve_frontend_build_dir() -> Optional[Path]:
+    configured = (os.environ.get("FRONTEND_BUILD_DIR") or "").strip()
+    candidates: list[Path] = []
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_absolute():
+            path = (ROOT_DIR.parent / path).resolve()
+        candidates.append(path)
+    candidates.append((ROOT_DIR.parent / "frontend" / "build").resolve())
+
+    for candidate in candidates:
+        if candidate.exists() and (candidate / "index.html").exists():
+            return candidate
+    return None
+
+
+def _resolve_frontend_response_path(frontend_dir: Path, requested_path: str) -> Path:
+    safe_root = frontend_dir.resolve()
+    normalized = (requested_path or "").lstrip("/")
+    candidate = (safe_root / normalized).resolve() if normalized else (safe_root / "index.html")
+    try:
+        candidate.relative_to(safe_root)
+    except ValueError:
+        return safe_root / "index.html"
+    if candidate.is_file():
+        return candidate
+    return safe_root / "index.html"
 
 # ─────────── Helper: Current User Dependency ───────────
 async def current_user_dep(request: Request):
@@ -269,6 +346,7 @@ async def _run_discovery_pipeline(
     query_limit = _discovery_query_limit(target)
     queries = query_variants(category, subcategory, description, limit=query_limit)
     allow_animated = requires_animation(description, subcategory)
+    allowed_terms = risk_term_allowlist(category, subcategory, description)
     per_query = _discovery_per_query(target, len(queries))
 
     if job_id:
@@ -300,8 +378,20 @@ async def _run_discovery_pipeline(
                 video.get("channel_name", ""),
                 video.get("description", ""),
                 allow_animated=allow_animated,
+                allowed_terms=allowed_terms,
             )
             if risky:
+                continue
+
+            relevant, _reason = is_text_relevant(
+                category,
+                subcategory,
+                description,
+                video.get("title", ""),
+                video.get("channel_name", ""),
+                video.get("description", ""),
+            )
+            if not relevant:
                 continue
 
             raw_candidates.append((video, query))
@@ -438,8 +528,7 @@ async def register(body: UserRegister, response: Response):
     user_id = str(result.inserted_id)
     access_token = create_access_token(user_id, email, "pending")
     refresh_token = create_refresh_token(user_id)
-    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
-    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    _set_auth_cookies(response, access_token, refresh_token)
     await log_audit(user_id, email, "USER_REGISTERED", f"User {body.name} registered")
     return {"_id": user_id, "email": email, "name": body.name.strip(), "role": "pending", "status": "active"}
 
@@ -462,8 +551,7 @@ async def login(body: UserLogin, request: Request, response: Response):
     user_id = str(user["_id"])
     access_token = create_access_token(user_id, email, user.get("role", "pending"))
     refresh_token = create_refresh_token(user_id)
-    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
-    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    _set_auth_cookies(response, access_token, refresh_token)
     return {
         "_id": user_id, "email": email, "name": user.get("name", ""),
         "role": user.get("role", "pending"), "status": user.get("status", "active")
@@ -471,8 +559,7 @@ async def login(body: UserLogin, request: Request, response: Response):
 
 @api_router.post("/auth/logout")
 async def logout(response: Response):
-    response.delete_cookie("access_token", path="/")
-    response.delete_cookie("refresh_token", path="/")
+    _clear_auth_cookies(response)
     return {"message": "Logged out"}
 
 @api_router.get("/auth/me")
@@ -494,7 +581,7 @@ async def refresh_token(request: Request, response: Response):
             raise HTTPException(status_code=401, detail="User not found")
         user_id = str(user["_id"])
         access_token = create_access_token(user_id, user["email"], user.get("role", "pending"))
-        response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
+        _set_access_cookie(response, access_token)
         return {"message": "Token refreshed"}
     except pyjwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Refresh token expired")
@@ -623,10 +710,7 @@ async def switch_role(request: Request, response: Response, user=Depends(current
 
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"role": new_role}})
     access_token = create_access_token(user["_id"], user["email"], new_role)
-    response.set_cookie(
-        key="access_token", value=access_token,
-        httponly=True, secure=False, samesite="lax", max_age=86400, path="/",
-    )
+    _set_access_cookie(response, access_token)
     await log_audit(user["_id"], user["email"], "ROLE_SWITCHED", f"Switched active role to {new_role}")
     return {"message": "Role switched", "role": new_role, "roles": allowed}
 
@@ -1083,6 +1167,7 @@ async def trim_video(task_id: str, body: TrimRequest, user=Depends(tasker_dep)):
         "trim_end": body.trim_end,
         "trimmed_duration": trimmed_duration,
         "download_status": "downloading",
+        "download_error": "",
         "drive_link": None,
         "drive_file_id": None,
         "step": "METADATA",
@@ -1132,7 +1217,10 @@ async def _background_section_download(task_id, video_id, youtube_url, trim_star
         full_path = await download_video(video_id, youtube_url)
         if not full_path:
             logger.error(f"[Task {task_id}] Download failed for {video_id}")
-            await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+            await db.tasks.update_one({"id": task_id}, {"$set": {
+                "download_status": "failed",
+                "download_error": "yt-dlp could not fetch this video. This is usually a YouTube rate limit (HTTP 429) or missing/expired cookies.",
+            }})
             return
 
         logger.info(f"[Task {task_id}] Downloaded: {full_path}")
@@ -1148,15 +1236,22 @@ async def _background_section_download(task_id, video_id, youtube_url, trim_star
                 "download_status": "completed",
                 "trimmed_path": trimmed_path,
                 "audio_sample_rate": actual_asr,
+                "download_error": "",
             }})
             logger.info(f"[Task {task_id}] Trim complete: {trimmed_path} (audio={actual_asr} Hz)")
         else:
             logger.error(f"[Task {task_id}] FFmpeg trim failed")
-            await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+            await db.tasks.update_one({"id": task_id}, {"$set": {
+                "download_status": "failed",
+                "download_error": "FFmpeg could not create the trimmed preview clip from the downloaded video.",
+            }})
 
     except Exception as e:
         logger.error(f"[Task {task_id}] Download/trim error: {e}")
-        await db.tasks.update_one({"id": task_id}, {"$set": {"download_status": "failed"}})
+        await db.tasks.update_one({"id": task_id}, {"$set": {
+            "download_status": "failed",
+            "download_error": str(e)[:300],
+        }})
 
 # Step 3: Metadata Form
 @api_router.post("/tasks/{task_id}/metadata")
@@ -2142,9 +2237,20 @@ async def drive_status(user=Depends(admin_dep)):
     setting = await db.settings.find_one({"key": "google_drive_service_account"})
     cookies_health = await check_cookies_health()
     configured = bool(setting and (setting.get("value_encrypted") or setting.get("value")))
+    target = await db.settings.find_one({"key": "drive_root_target"})
+    if configured and not target:
+        try:
+            service = await get_drive_service()
+            if service:
+                await resolve_drive_target(db, service)
+                target = await db.settings.find_one({"key": "drive_root_target"})
+        except Exception as exc:
+            logger.warning("Drive target resolution failed during status check: %s", exc)
     return {
         "drive_configured": configured,
         "configured": configured,
+        "target_name": (target or {}).get("name") or DRIVE_TARGET_NAME,
+        "target_kind": (target or {}).get("kind") or "unresolved",
         "cookies": cookies_health
     }
 
@@ -2238,6 +2344,15 @@ async def system_health(user=Depends(admin_dep)):
     ytdlp_version = await _version(ytdlp_path, ["--version"]) if ytdlp_path else ""
 
     drive_sa = await db.settings.find_one({"key": "google_drive_service_account"})
+    drive_target = await db.settings.find_one({"key": "drive_root_target"})
+    if drive_sa and not drive_target:
+        try:
+            service = await get_drive_service()
+            if service:
+                await resolve_drive_target(db, service)
+                drive_target = await db.settings.find_one({"key": "drive_root_target"})
+        except Exception as exc:
+            logger.warning("Drive target resolution failed during system health check: %s", exc)
     cookies = await check_cookies_health()
 
     return {
@@ -2253,6 +2368,8 @@ async def system_health(user=Depends(admin_dep)):
         },
         "drive": {
             "service_account_configured": bool(drive_sa),
+            "target_name": (drive_target or {}).get("name") or DRIVE_TARGET_NAME,
+            "target_kind": (drive_target or {}).get("kind") or "unresolved",
         },
         "cookies": cookies,
     }
@@ -2347,6 +2464,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_frontend(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not found")
+
+    frontend_dir = _resolve_frontend_build_dir()
+    if not frontend_dir:
+        raise HTTPException(status_code=404, detail="Frontend build not found")
+
+    response_path = _resolve_frontend_response_path(frontend_dir, full_path)
+    return FileResponse(response_path)
+
 @app.on_event("startup")
 async def startup():
     await db.connect()
@@ -2370,9 +2500,12 @@ async def startup():
     await ensure_ytdlp_installed()
     await resurrect_stuck_downloads()
     await prune_stale_cache_files()
-    # Auto-start cron job
-    await cron_job.start()
-    logger.info("Platform started, admin seeded, categories loaded, cron job started")
+    cron_enabled = _env_flag("ENABLE_DISCOVERY_CRON", default=True)
+    if cron_enabled:
+        await cron_job.start()
+        logger.info("Platform started, admin seeded, categories loaded, cron job started")
+    else:
+        logger.info("Platform started, admin seeded, categories loaded, cron job disabled by env")
 
 
 async def resurrect_stuck_downloads():
@@ -2539,10 +2672,7 @@ async def backfill_user_roles(database):
 
 
 async def seed_categories(database):
-    """Seed categories from the predefined list."""
-    existing = await database.categories.count_documents({})
-    if existing > 0:
-        return
+    """Seed predefined categories and backfill any missing rows."""
 
     categories_data = [
         {"category": "AV_SYNC_SOUND_EFFECTS", "subcategory": "Impacts & Collisions", "description": "Objects striking surfaces, balls bouncing, doors slamming, punches landing — visual impact perfectly synced with audio crack/thud/crash."},
@@ -2583,10 +2713,45 @@ async def seed_categories(database):
         {"category": "PERSON_EMOTING", "subcategory": "Fear & Surprise", "description": "Shock, horror, startle reactions, jump scares — wide eyes, gasps, recoiling, freezing in place."},
         {"category": "PERSON_EMOTING", "subcategory": "Complex & Mixed Emotions", "description": "Bittersweet moments, nervous excitement, conflicted feelings — subtle expressions that blend multiple emotions simultaneously."},
         {"category": "PERSON_EMOTING", "subcategory": "Disgust & Discomfort", "description": "Gagging, wincing, recoiling from smell or taste, cringing, squirming — visceral physical reactions to disgusting or uncomfortable stimuli."},
+        {"category": "CINEMATIC_EMOTION_CLIPS", "subcategory": "Joy, Love & Infatuation", "description": "Subtle Hollywood-style joy, romance, infatuation, and affectionate reactions from movie scenes. Prioritize realistic acting, expressive faces, 8-16 second cinematic moments, 1080p+ landscape visuals, and scenes that work without needing full plot context. Avoid subtitles, meme edits, and heavy overlays."},
+        {"category": "CINEMATIC_EMOTION_CLIPS", "subcategory": "Sadness, Crying & Grief", "description": "Movie scenes with believable sadness, heartbreak, grief, or crying. Focus on subtle facial emotion, emotional pain, and authentic cinematic acting rather than melodrama. Prefer clean 1080p+ landscape clips around 8-16 seconds with strong close-up reactions and no subtitles or logos."},
+        {"category": "CINEMATIC_EMOTION_CLIPS", "subcategory": "Anger, Upset & Sarcasm", "description": "Cinematic clips showing restrained anger, irritation, upset reactions, or sharp sarcasm in realistic Hollywood performances. Prioritize clean emotional clarity, readable facial expressions, and scenes with strong acting beats in 8-16 second 1080p+ landscape footage."},
+        {"category": "CINEMATIC_EMOTION_CLIPS", "subcategory": "Excitement & Emotional Release", "description": "Movie moments with excitement, relief, celebration, or a surge of emotional release. Keep the acting grounded and believable, with clear facial expressions and cinematic energy. Prefer 1080p+ landscape scenes around 8-16 seconds and avoid flashy edits, captions, or overdramatic performances."},
+        {"category": "CINEMATIC_EMOTION_CLIPS", "subcategory": "Realization & Emotional Turns", "description": "Layered movie scenes where a character realizes something important or shifts emotion mid-scene. Good fits include smiling before crying, sudden emotional understanding, or subtle emotional transitions. Prefer close-up or medium-shot 1080p+ landscape clips around 8-16 seconds with authentic acting."},
+        {"category": "CINEMATIC_EMOTION_CLIPS", "subcategory": "Breakdowns & Mixed Transitions", "description": "Emotionally intense cinematic moments with breakdowns, mixed feelings, or believable emotional unraveling. Focus on realistic acting, expressive but not exaggerated reactions, and transitions between multiple emotions in clean 1080p+ landscape scenes around 8-16 seconds."},
+        {"category": "IMMERSIVE_SPORTS_CLIPS", "subcategory": "Swimming & Underwater Angles", "description": "Professional 1080p+ landscape sports footage with immersive swimming moments such as underwater race shots, flip turns, dive entries, or race-start perspectives. Prioritize clean broadcast visuals, natural water audio, minimal commentary, and strong athletic action in 8-16 second clips."},
+        {"category": "IMMERSIVE_SPORTS_CLIPS", "subcategory": "Gymnastics & Acrobatics", "description": "Broadcast-quality gymnastics or acrobatic competition clips with powerful landings, loops, flips, and precision movement. Prioritize 1080p+ landscape footage, clean ambient or equipment audio, visually impressive effort, and minimal overlays or commentary in 8-16 second segments."},
+        {"category": "IMMERSIVE_SPORTS_CLIPS", "subcategory": "Running, Track & Field", "description": "Immersive track and field footage with explosive starts, sprint finishes, hurdles, relay exchanges, or field-event impact moments. Prefer 1080p+ professional broadcast visuals, natural footsteps or stadium sound, dynamic angles, and minimal commentary in 8-16 second landscape clips."},
+        {"category": "IMMERSIVE_SPORTS_CLIPS", "subcategory": "Skating & Winter Sports", "description": "Professional skating or winter sports clips with speed, graceful motion, hard landings, or dramatic turns. Look for 1080p+ landscape footage, immersive ice or snow audio, slow-motion impact when useful, and clean broadcast visuals without distracting overlays."},
+        {"category": "IMMERSIVE_SPORTS_CLIPS", "subcategory": "Precision & Equipment Sports", "description": "Broadcast-quality sports moments where gear or equipment sound matters, such as archery bow releases, rowing strokes, racket hits, weightlifting strain, or climbing effort. Prioritize 1080p+ landscape clips with audible sport sounds, clean visuals, and authentic athletic intensity."},
+        {"category": "IMMERSIVE_SPORTS_CLIPS", "subcategory": "Team, Contact & Stadium Sports", "description": "Visually impressive team or contact sports clips with strong effort, collision, crowd energy, or stadium scale. Focus on 1080p+ landscape broadcast footage, dynamic camera angles, audible sport action, and diverse athletes. Avoid fan-cam, vertical, mobile-shot, or heavily watermarked footage."},
     ]
 
-    await database.categories.insert_many(categories_data)
-    logger.info(f"Seeded {len(categories_data)} categories")
+    inserted = 0
+    updated = 0
+    for item in categories_data:
+        existing = await database.categories.find_one(
+            {"category": item["category"], "subcategory": item["subcategory"]},
+            {"_id": 1},
+        )
+        result = await database.categories.update_one(
+            {"category": item["category"], "subcategory": item["subcategory"]},
+            {
+                "$set": {"description": item["description"]},
+                "$setOnInsert": {
+                    "category": item["category"],
+                    "subcategory": item["subcategory"],
+                },
+            },
+            upsert=True,
+        )
+        if not existing:
+            inserted += 1
+        elif getattr(result, "modified_count", 0):
+            updated += 1
+
+    total = await database.categories.count_documents({})
+    logger.info("Categories synced: %s inserted, %s updated, %s total", inserted, updated, total)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
@@ -2605,11 +2770,31 @@ def _resolve_local_secret_path(env_var: str) -> Optional[Path]:
     return path
 
 
+def _discover_local_service_account_path() -> Optional[Path]:
+    candidate_names = (
+        "service_account.json",
+        "service-account.json",
+        "google-service-account.json",
+    )
+    search_roots = (
+        ROOT_DIR.parent,
+        ROOT_DIR,
+    )
+    for root in search_roots:
+        for name in candidate_names:
+            path = (root / name).resolve()
+            if path.exists() and path.is_file():
+                return path
+    return None
+
+
 def _load_service_account_from_env() -> Optional[dict]:
     raw_json = (os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
     source = "GOOGLE_SERVICE_ACCOUNT_JSON"
     if not raw_json:
         file_path = _resolve_local_secret_path("GOOGLE_SERVICE_ACCOUNT_JSON_FILE")
+        if not file_path:
+            file_path = _discover_local_service_account_path()
         if not file_path:
             return None
         if not file_path.exists():

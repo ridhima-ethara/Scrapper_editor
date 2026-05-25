@@ -16,8 +16,10 @@ ROOT = Path(__file__).resolve().parent
 DOWNLOADS_DIR = str(ROOT / "downloads")
 TRIMMED_DIR = str(ROOT / "trimmed")
 COOKIES_PATH = str(ROOT / "cookies.txt")
-SHARED_DRIVE_ID = "0AO00gp5CeLMPUk9PVA"   # T2AV Video links (Shared Drive root)
-METADATA_FOLDER_NAME = "T2AV Meta Data"   # sibling subfolder created on demand
+DRIVE_TARGET_NAME = (os.environ.get("GOOGLE_DRIVE_ROOT_NAME") or "T2AV Video links").strip() or "T2AV Video links"
+METADATA_FOLDER_NAME = (
+    os.environ.get("GOOGLE_DRIVE_METADATA_FOLDER_NAME") or "T2AV Meta Data"
+).strip() or "T2AV Meta Data"
 
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 os.makedirs(TRIMMED_DIR, exist_ok=True)
@@ -485,28 +487,112 @@ def _make_public(service, file_id):
         logger.warning(f"Could not set public permission on {file_id}: {msg[:200]}")
 
 
+def _drive_query_string(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace("'", "\\'")
+
+
+async def _cache_drive_target(db, *, target_id: str, kind: str, name: str) -> None:
+    await db.settings.update_one(
+        {"key": "drive_root_target"},
+        {"$set": {
+            "key": "drive_root_target",
+            "value": target_id,
+            "kind": kind,
+            "name": name,
+        }},
+        upsert=True,
+    )
+
+
+async def resolve_drive_target(db, service) -> dict | None:
+    """Resolve the upload root as either a Shared Drive or a shared folder.
+
+    This keeps local setups flexible: some teams share a real Shared Drive with
+    the service account, others share a normal folder named
+    ``T2AV Video links``. We support both and cache the resolved target in the
+    settings collection so later uploads are fast.
+    """
+    setting = await db.settings.find_one({"key": "drive_root_target"})
+    if setting and setting.get("value") and setting.get("kind"):
+        return {
+            "id": setting["value"],
+            "kind": setting["kind"],
+            "name": setting.get("name") or DRIVE_TARGET_NAME,
+        }
+
+    configured_id = (os.environ.get("GOOGLE_DRIVE_ROOT_ID") or "").strip()
+    configured_kind = (os.environ.get("GOOGLE_DRIVE_ROOT_KIND") or "folder").strip().lower()
+    if configured_id:
+        kind = configured_kind if configured_kind in {"folder", "shared_drive"} else "folder"
+        await _cache_drive_target(db, target_id=configured_id, kind=kind, name=DRIVE_TARGET_NAME)
+        return {"id": configured_id, "kind": kind, "name": DRIVE_TARGET_NAME}
+
+    try:
+        drives = service.drives().list(pageSize=100).execute().get("drives", [])
+        for drive in drives:
+            if (drive.get("name") or "").strip() == DRIVE_TARGET_NAME:
+                target = {"id": drive["id"], "kind": "shared_drive", "name": DRIVE_TARGET_NAME}
+                await _cache_drive_target(db, target_id=target["id"], kind=target["kind"], name=target["name"])
+                logger.info("Resolved Drive target as Shared Drive: %s (%s)", DRIVE_TARGET_NAME, target["id"])
+                return target
+    except Exception as e:
+        logger.warning(f"Shared Drive lookup failed for {DRIVE_TARGET_NAME}: {e}")
+
+    q = (
+        f"name = '{_drive_query_string(DRIVE_TARGET_NAME)}' and "
+        "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    try:
+        files = service.files().list(
+            q=q,
+            corpora="allDrives",
+            includeItemsFromAllDrives=True,
+            supportsAllDrives=True,
+            pageSize=20,
+            fields="files(id, name, parents, driveId)",
+        ).execute().get("files", [])
+        if files:
+            folder = files[0]
+            target = {"id": folder["id"], "kind": "folder", "name": folder.get("name") or DRIVE_TARGET_NAME}
+            await _cache_drive_target(db, target_id=target["id"], kind=target["kind"], name=target["name"])
+            logger.info("Resolved Drive target as folder: %s (%s)", target["name"], target["id"])
+            return target
+    except Exception as e:
+        logger.warning(f"Folder lookup failed for {DRIVE_TARGET_NAME}: {e}")
+
+    logger.error(
+        "Could not resolve Google Drive target named %r. Share that folder or Shared Drive with the service account.",
+        DRIVE_TARGET_NAME,
+    )
+    return None
+
+
 async def _resolve_metadata_folder(db, service):
     """Return (and cache) the Drive folder ID for ``T2AV Meta Data``.
 
     Lookup order:
       1. ``settings.metadata_drive_folder_id`` (cached result of a prior run)
-      2. Search the Shared Drive for a folder by that name and persist the ID
-      3. Create the folder under the Shared Drive root and persist the ID
+      2. Search the upload root for a folder by that name and persist the ID
+      3. Create the folder under the upload root and persist the ID
     """
     setting = await db.settings.find_one({"key": "metadata_drive_folder_id"})
     if setting and setting.get("value"):
         return setting["value"]
 
+    drive_target = await resolve_drive_target(db, service)
+    if not drive_target:
+        return None
+
     # 2. Try to find existing folder
     q = (
-        f"name = '{METADATA_FOLDER_NAME}' and "
+        f"'{drive_target['id']}' in parents and "
+        f"name = '{_drive_query_string(METADATA_FOLDER_NAME)}' and "
         f"mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     )
     try:
         results = service.files().list(
             q=q,
-            corpora="drive",
-            driveId=SHARED_DRIVE_ID,
+            corpora="allDrives",
             includeItemsFromAllDrives=True,
             supportsAllDrives=True,
             fields="files(id, name)",
@@ -530,7 +616,7 @@ async def _resolve_metadata_folder(db, service):
             body={
                 "name": METADATA_FOLDER_NAME,
                 "mimeType": "application/vnd.google-apps.folder",
-                "parents": [SHARED_DRIVE_ID],
+                "parents": [drive_target["id"]],
             },
             fields="id",
             supportsAllDrives=True,
@@ -551,7 +637,7 @@ async def _resolve_metadata_folder(db, service):
 
 
 async def upload_to_drive(db, file_path, filename, folder_name=None):
-    """Upload the trimmed clip to the 'T2AV Video links' Shared Drive.
+    """Upload the trimmed clip to the configured Google Drive target.
 
     Sets the file sharing to 'Anyone with the link → Reader' so the QR / admin
     can preview without granting per-user access. Returns (file_id, drive_link).
@@ -568,7 +654,10 @@ async def upload_to_drive(db, file_path, filename, folder_name=None):
         if setting.get("value_encrypted"):
             service_account = decrypt_json(setting["value_encrypted"])
         service = _build_drive_service(service_account)
-        file_metadata = {"name": filename, "parents": [SHARED_DRIVE_ID]}
+        drive_target = await resolve_drive_target(db, service)
+        if not drive_target:
+            return None, None
+        file_metadata = {"name": filename, "parents": [drive_target["id"]]}
         media = MediaFileUpload(file_path, mimetype="video/mp4", resumable=True)
         file = service.files().create(
             body=file_metadata,

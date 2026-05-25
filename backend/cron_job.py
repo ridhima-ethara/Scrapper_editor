@@ -22,14 +22,16 @@ from drive_utils import get_cookies_path, resolve_bin
 from sourcing import (
     assess_video,
     is_text_risky,
+    is_text_relevant,
     query_variants,
+    risk_term_allowlist,
     requires_animation,
 )
 
 logger = logging.getLogger(__name__)
 
 # Per-cycle stats counters
-_REJECT_REASONS = ("text_risk", "tech_fail", "enrich_fail", "duplicate")
+_REJECT_REASONS = ("text_risk", "category_mismatch", "tech_fail", "enrich_fail", "duplicate")
 
 
 class VideoCronJob:
@@ -137,6 +139,7 @@ class VideoCronJob:
         """Run the full sourcing pipeline for one (cat, sub) pair."""
         queries = query_variants(category, subcategory, description, limit=4)
         allow_animated = requires_animation(description, subcategory)
+        allowed_terms = risk_term_allowlist(category, subcategory, description)
         seen_ids: set[str] = set()
         discovered = 0
 
@@ -163,10 +166,24 @@ class VideoCronJob:
                     vid.get("channel_name", ""),
                     vid.get("description", ""),
                     allow_animated=allow_animated,
+                    allowed_terms=allowed_terms,
                 )
                 if risky:
                     self._bump_reject("text_risk")
                     logger.debug("Rejected %s (text risk: %s)", vid_id, term)
+                    continue
+
+                relevant, reason = is_text_relevant(
+                    category,
+                    subcategory,
+                    description,
+                    vid.get("title", ""),
+                    vid.get("channel_name", ""),
+                    vid.get("description", ""),
+                )
+                if not relevant:
+                    self._bump_reject("category_mismatch")
+                    logger.debug("Rejected %s (category mismatch: %s)", vid_id, reason)
                     continue
                 survivors.append(vid)
 

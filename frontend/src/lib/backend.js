@@ -13,7 +13,10 @@ export function getBackendOrigin() {
 
   const pageUrl = new URL(window.location.href);
   if (!configured) {
-    return `${pageUrl.protocol}//${pageUrl.hostname}:8000`;
+    if (isLocalHostname(pageUrl.hostname) && pageUrl.port === "3000") {
+      return `${pageUrl.protocol}//${pageUrl.hostname}:8000`;
+    }
+    return pageUrl.origin;
   }
 
   try {

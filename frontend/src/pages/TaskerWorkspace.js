@@ -387,7 +387,9 @@ export default function TaskerWorkspace() {
                 <div className="flex flex-col items-center gap-4 p-8 max-w-sm text-center">
                   <Warning size={36} className="text-red-400" />
                   <p className="text-sm text-white font-medium">Trimmed clip not available</p>
-                  <p className="text-xs text-slate-400">Download failed or hasn't started. Go back to Trim step to re-download.</p>
+                  <p className="text-xs text-slate-400">
+                    {task.download_error || "Download failed or hasn't started. Go back to Trim step to re-download."}
+                  </p>
                   <button onClick={retrim} disabled={loading}
                     className="bg-teal-600 text-white rounded-lg text-xs font-semibold px-4 py-2 hover:bg-teal-500 transition-all flex items-center gap-1.5">
                     <ArrowCounterClockwise size={12} /> Retrim & Redownload
